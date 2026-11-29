@@ -470,14 +470,14 @@ type modelCostEntry struct {
 }
 
 // costPerReq 每次请求的平均扣费（选号分层的权威口径）。
-// TotalRequests==0 是老 state.json 的迁移形态：沿用旧 CostPer1k，绝不置 0——
-// 否则升级后全池瞬间按 0 成本挤进 tier 0。
+//
+// TotalRequests==0 是老 state.json 的迁移形态：旧 CostPer1k 是「每千 token 单价」，
+// 与 per-request 量纲不同，**不能**直接当成每次请求成本参与排序（2026-11-28
+// 审查：长请求时代旧值会小几十倍，收费号会被误判成最便宜优先选中）。迁移期按
+// 未知处理，等第一笔新观测写入后再参与成本排序。
 func (mc modelCostEntry) costPerReq() float64 {
 	if mc.TotalRequests > 0 {
 		return mc.TotalCredit / float64(mc.TotalRequests)
-	}
-	if mc.CostPer1k > 0 {
-		return mc.CostPer1k
 	}
 	return 0
 }
@@ -496,17 +496,15 @@ func (mc modelCostEntry) per1k() float64 {
 //   - 1 = 无观测 / 单笔 0 未知（单笔 credit=0 可能只是短请求的固定底价豁免）
 //   - 2 = 已累计观测收费
 //
-// Requests==0 是老 state.json 迁移形态：保留旧的免费/收费结论（CostPer1k<=0 且
-// Samples>=2 视为旧免费观测；单笔旧 0 观测按未知处理，与新的「单笔 0 不判免费」一致）。
+// Requests==0 是老 state.json 迁移形态：只保留**免费**这个可用旧结论
+// （CostPer1k<=0 且 Samples>=2）；旧收费观测的单位不可比，按未知（tier 1）处理，
+// 等新样本落账再分层。
 func (mc modelCostEntry) costTier() int {
 	if mc.TotalRequests == 0 {
-		if mc.CostPer1k <= 0 {
-			if mc.Samples >= 2 {
-				return 0
-			}
-			return 1
+		if mc.CostPer1k <= 0 && mc.Samples >= 2 {
+			return 0
 		}
-		return 2
+		return 1
 	}
 	if mc.TotalCredit == 0 {
 		if mc.TotalRequests >= 2 {

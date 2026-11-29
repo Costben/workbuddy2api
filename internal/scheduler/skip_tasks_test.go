@@ -85,9 +85,10 @@ func TestSkipTasksAccountSkippedByCheckin(t *testing.T) {
 	}
 }
 
-// TestSkipTasksAccountSkippedByKeepalive 保活循环同样跳过：即使令牌已临近
-// 过期、按需刷新判定会命中，也不得对标记账号发起 /token/refresh。
-func TestSkipTasksAccountSkippedByKeepalive(t *testing.T) {
+// TestSkipTasksAccountStillRefreshedByKeepalive 保活**不能**被 skip_tasks 跳过：
+// 只转发、不跑成长任务的账号也必须续期，否则 AT 到期后转发会 401
+// （2026-11-28 审查：0060 曾把它一起停掉，等于两个月后自动废号）。
+func TestSkipTasksAccountStillRefreshedByKeepalive(t *testing.T) {
 	var refreshes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -113,14 +114,13 @@ func TestSkipTasksAccountSkippedByKeepalive(t *testing.T) {
 
 	s.RunKeepaliveNow()
 
-	if n := refreshes.Load(); n != 1 {
-		t.Errorf("token refresh calls=%d want 1（只有 normal 账号）", n)
+	if n := refreshes.Load(); n != 2 {
+		t.Errorf("token refresh calls=%d want 2（skip_tasks 账号也要续期）", n)
 	}
-	if _, err := os.Stat(normalPath); err != nil {
-		t.Errorf("normal 账号刷新后应写回文件: %v", err)
-	}
-	if _, err := os.Stat(skipPath); !os.IsNotExist(err) {
-		t.Errorf("skip 账号不应被刷新/写回（文件不应存在），err=%v", err)
+	for _, path := range []string{normalPath, skipPath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("账号刷新后应写回文件 %s: %v", path, err)
+		}
 	}
 }
 

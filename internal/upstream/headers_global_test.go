@@ -146,6 +146,14 @@ func TestDefaultWorkBuddyUAForGlobal(t *testing.T) {
 	if got := c3.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy AI/6.0.0 CLI/9.9.9" {
 		t.Errorf("defaultWorkBuddyUAFor(global, cli) = %q", got)
 	}
+	// legacyCLIUA 与 ua_style 无关：/v3/config 的 UA 门禁只认三段式。
+	c4 := &Client{ClientVersion: "6.0.0", CliVersion: "9.9.9"} // 默认 desktop
+	if got := c4.legacyCLIUA(&auth.Auth{}); got != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/9.9.9" {
+		t.Errorf("legacyCLIUA(cn) = %q", got)
+	}
+	if got := c4.legacyCLIUA(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy AI/6.0.0 CLI/9.9.9" {
+		t.Errorf("legacyCLIUA(global) = %q", got)
+	}
 }
 
 // mustRequest 构造一个无 body 的 POST 请求（测试 ChatHeaders 用）。

@@ -187,8 +187,23 @@ func MoveSystemToUser(body []byte) ([]byte, bool) {
 		role, _ := mm["role"].(string)
 		switch role {
 		case "system", "developer":
-			if s, ok := mm["content"].(string); ok && s != "" {
-				sysTexts = append(sysTexts, s)
+			switch content := mm["content"].(type) {
+			case string:
+				if content != "" {
+					sysTexts = append(sysTexts, content)
+				}
+			case []any:
+				// system 也可能是 content parts 数组（部分客户端把 system 写成
+				// `[{type:"text"...}]`）：只取 text part，其它 part 忽略。
+				for _, part := range content {
+					pm, ok := part.(map[string]any)
+					if !ok || pm["type"] != "text" {
+						continue
+					}
+					if text, ok := pm["text"].(string); ok && text != "" {
+						sysTexts = append(sysTexts, text)
+					}
+				}
 			}
 		case "user":
 			if firstUser < 0 {
@@ -203,12 +218,28 @@ func MoveSystemToUser(body []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	userText, ok := um["content"].(string)
-	if !ok {
+	// system 文本放前、user 原有内容放后：语义顺序不变（设定先于用户输入）。
+	//
+	// 两种 content 形态都要支持（issue #479）：
+	//   - 字符串：直接拼在前面（原有行为）；
+	//   - 数组：Codex / 多模态客户端的 user content 是 `[{type:"text"...}, {type:"image_url"...}]`，
+	//     以前这里 `.(string)` 失败就整条放弃——于是 11128 的请求级抢救对这些请求
+	//     从来不生效，只能把 400 原样透给客户端。现在把 system 文本作为**第一个
+	//     text part** 插到数组最前，其余 part（含图片）逐字不动。
+	//   - 其它类型（nil / 数字等）：仍保守放弃，不猜结构。
+	sysText := strings.Join(sysTexts, "\n\n")
+	var moved any
+	switch content := um["content"].(type) {
+	case string:
+		moved = sysText + "\n\n" + content
+	case []any:
+		parts := make([]any, 0, len(content)+1)
+		parts = append(parts, map[string]any{"type": "text", "text": sysText})
+		parts = append(parts, content...)
+		moved = parts
+	default:
 		return nil, false
 	}
-	// 系统文本放前、user 原有内容放后：语义顺序不变（设定先于用户输入）。
-	moved := strings.Join(sysTexts, "\n\n") + "\n\n" + userText
 	rewritten := make([]any, 0, len(msgs)-len(sysTexts)+1)
 	rewritten = append(rewritten, map[string]any{"role": "system", "content": Degraded})
 	for i, m := range msgs {

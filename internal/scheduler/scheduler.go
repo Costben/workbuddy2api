@@ -612,7 +612,8 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			continue
 		}
 		// 账号级「不参与任务」（issue #437）：企业账号没有个人成长体系，签到恒
-		// 400/10001；它在池里照常转发，但任何定时任务都不该再打它。
+		// 400/10001；它在池里照常转发，但成长任务都不该再打它。token 保活是例外
+		// ——不续期的话「只转发」的账号两个月后必然 401（2026-11-28 审查）。
 		if a.SkipTasks {
 			oc.Status, oc.Detail = CheckinSkipped, "skip_tasks"
 			skipN++
@@ -1100,10 +1101,6 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.RefreshTokenValue() == "" {
 			skipped++
-			continue
-		}
-		if a.SkipTasks {
-			skipped++ // 账号级「不参与任务」：保活也不跑（issue #437）
 			continue
 		}
 		// 按需刷新：临近到期 / 到期未知且久未刷 / 久未轮换（见 keepaliveRefreshDue）。

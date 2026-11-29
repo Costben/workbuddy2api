@@ -62,5 +62,11 @@
   "0061-task-runner-new-codes.patch": "d495d244870d38677f9ef16352a834c6be387fdacce761090949dfa3e734173d",
   "0062-proxy-config-hot-reload.patch": "64c09f0df6d758998c7c801b9360810f48ea52ebfae5ca2046ed351fc5993cfc",
   "0063-ua-desktop-alignment.patch": "13053a9b40d42640d07fd1ce5488c12c7fb014e167ee4628a02cbbc2f277f478",
-  "0064-prompt-neutral-fallback.patch": "2346e7f1035fd8bf8f2d44a4585ab278bf588e6a5c15e4ac5022eca38da0b2f1"
+  "0064-prompt-neutral-fallback.patch": "34b625c7d8668a6d0070752065a6a2167b5fb0ca786114a6d1eb33b661bb7c91",
+  "0065-move-system-multimodal.patch": "5c8837f94eb748a19b72636777146da284889c901964b8807e4525d8e43968f2",
+  "0066-skip-tasks-keepalive.patch": "f19a9050609b52b1c78e0123d5cfa7d81e41f12eb269c3472f74881065c1dedc",
+  "0067-cost-legacy-migration.patch": "ca6721b5309c9cf06ae0b5682ad918c2b8ca7e4d6d97871e798b14734f9abe17",
+  "0068-v3-config-cli-ua.patch": "d1a319f2824734158e8b0614a50f41c8f9a30765a905b908c08d5e6e35eff62e",
+  "0069-proxy-log-redact.patch": "4a12ebe4d2388c476a4c429714fa3503d01a03422e3b190555d4557113fc3e46",
+  "0070-move-system-parts.patch": "11ceb6b4a66a8fdb6a4f348bf4ca5771b1e8b0b309e66657c1c9b72555c0c20b"
 }

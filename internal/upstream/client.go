@@ -1965,10 +1965,13 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	// CommonHeaders 当前默认桌面单段式 UA；历史上三段式 CLI UA 已实测可通过
-	// /v3/config 的 UA 门禁（Bearer + web UA → 400 code 12403，见
-	// global-models-missing.md）。若桌面形态被拒，可用 upstream.ua_style=cli 回退。
+	// /v3/config 的 UA 门禁只放行三段式 CLI UA（Bearer + 单段/网页 UA → 400
+	// code 12403，见 global-models-missing.md）。默认 UA 改成桌面单段后，这里
+	// 必须显式覆写回 CLI 形态；用户显式配了 user_agent 则尊重其选择。
 	c.CommonHeaders(req, a)
+	if c.UserAgent == "" {
+		req.Header.Set("User-Agent", c.legacyCLIUA(a))
+	}
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
