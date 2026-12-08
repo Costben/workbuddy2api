@@ -1,8 +1,8 @@
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index fe6857d..b5c0561 100644
+index 25d2817..3557b10 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -194,6 +194,12 @@ func main() {
+@@ -202,6 +202,12 @@ func main() {
  	if scheduleSeed == "" {
  		scheduleSeed = cfg.AuthDir
  	}
@@ -15,7 +15,7 @@ index fe6857d..b5c0561 100644
  	sch := scheduler.New(scheduler.Config{
  		AccountDelayMinSeconds: cfg.Schedule.AccountDelayMinSeconds,
  		AccountDelayMaxSeconds: cfg.Schedule.AccountDelayMaxSeconds,
-@@ -215,6 +221,8 @@ func main() {
+@@ -223,6 +229,8 @@ func main() {
  		KeepaliveDisabled:      !cfg.Schedule.KeepaliveEnabled,
  		SchoolDisabled:         !cfg.Schedule.SchoolEnabled,
  		CatDisabled:            !cfg.Schedule.CatEnabled,
@@ -24,7 +24,7 @@ index fe6857d..b5c0561 100644
  	})
  	switch {
  	case !cfg.Schedule.CheckinEnabled:
-@@ -249,6 +257,11 @@ func main() {
+@@ -257,6 +265,11 @@ func main() {
  	} else {
  		log.Printf("夜猫子任务已启用：%v 点（task_runner.py ALL --yes --only black_cat）", cfg.Schedule.CatHours)
  	}
@@ -36,7 +36,7 @@ index fe6857d..b5c0561 100644
  
  	h := server.NewHandler(server.Config{
  		Pool:                     p,
-@@ -275,6 +288,9 @@ func main() {
+@@ -283,6 +296,9 @@ func main() {
  	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
  	defer stop()
  	go sch.Run(ctx)
@@ -134,7 +134,7 @@ index 73ac8cd..de31874 100644
  //
  // 为什么不用 `[-1]` 之类的哨兵值表意"禁用"：非法小时被静默吞掉时，用户以为关掉了签到，
 diff --git a/internal/pool/entry.go b/internal/pool/entry.go
-index f5a0cf0..9080dfe 100644
+index 9ddbf78..4669440 100644
 --- a/internal/pool/entry.go
 +++ b/internal/pool/entry.go
 @@ -43,6 +43,10 @@ type Status struct {
@@ -149,10 +149,10 @@ index f5a0cf0..9080dfe 100644
  	// 仅「带解析时间 6004」触发的模型级独立冷却（modelCooldowns 未到期条目）时非空，
  	// 每模型一行；运维据此看到"账号 A 的模型 X 还在限额中，预计 Z 时间恢复"。到期即消失（零回归）。
 diff --git a/internal/pool/state.go b/internal/pool/state.go
-index 87e16e2..be2656d 100644
+index f5f1d9d..fcc76f8 100644
 --- a/internal/pool/state.go
 +++ b/internal/pool/state.go
-@@ -493,6 +493,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
+@@ -508,6 +508,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
  		Realm:      e.a.Realm(),
  		Nickname:   e.a.Nickname,
  		Credits:    e.credits,
@@ -372,10 +372,10 @@ index 0000000..ac69108
 +	}
 +}
 diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
-index ea2116e..0b088b4 100644
+index eef4479..de91843 100644
 --- a/internal/scheduler/scheduler.go
 +++ b/internal/scheduler/scheduler.go
-@@ -56,6 +56,12 @@ type Config struct {
+@@ -57,6 +57,12 @@ type Config struct {
  	SchoolDisabled bool
  	// CatDisabled 显式关闭夜猫子任务排程（schedule.cat_enabled=false）。
  	CatDisabled bool
@@ -388,7 +388,7 @@ index ea2116e..0b088b4 100644
  }
  
  // Scheduler 调度器。
-@@ -372,6 +378,91 @@ func (s *Scheduler) Run(ctx context.Context) {
+@@ -373,6 +379,91 @@ func (s *Scheduler) Run(ctx context.Context) {
  	}
  }
  

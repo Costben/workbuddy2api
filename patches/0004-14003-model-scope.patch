@@ -1,8 +1,8 @@
 diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
-index e0f14b2..9fb05c0 100644
+index b74c198..517bc0c 100644
 --- a/internal/pool/cooldown.go
 +++ b/internal/pool/cooldown.go
-@@ -109,6 +109,59 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
+@@ -108,6 +108,59 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
  	}
  }
  
@@ -62,7 +62,7 @@ index e0f14b2..9fb05c0 100644
  // BlockModelBackoff 11102「该后端无此模型」的 (账号, 模型) 负缓存入口（handler.applyErrorPolicy
  // 调用）。复用 modelCooldowns 机制（不新建平行状态）：写 modelCooldowns[model]，Until 为指数退避
  // TTL，选号侧 healthyForModel 自动对该账号避开该模型。
-@@ -156,10 +209,13 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
+@@ -155,10 +208,13 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
  	p.dirty.Store(true)
  }
  
@@ -80,7 +80,7 @@ index e0f14b2..9fb05c0 100644
  func (p *Pool) BlockModelClear(uid, model string) {
  	if uid == "" || model == "" {
  		return
-@@ -171,7 +227,7 @@ func (p *Pool) BlockModelClear(uid, model string) {
+@@ -170,7 +226,7 @@ func (p *Pool) BlockModelClear(uid, model string) {
  		return
  	}
  	mc, exists := e.modelCooldowns[model]
@@ -90,10 +90,10 @@ index e0f14b2..9fb05c0 100644
  	}
  	delete(e.modelCooldowns, model)
 diff --git a/internal/pool/entry.go b/internal/pool/entry.go
-index 478caf5..f5a0cf0 100644
+index fd04bc2..9ddbf78 100644
 --- a/internal/pool/entry.go
 +++ b/internal/pool/entry.go
-@@ -491,6 +491,16 @@ const (
+@@ -590,6 +590,16 @@ const (
  	modelBlockShift   = 6 // 2^6=64 倍后封顶：2m×64>10m，实际封顶锚定 10m
  )
  
@@ -111,10 +111,10 @@ index 478caf5..f5a0cf0 100644
  // 12153 会被临时性触发（网络抖动/上游闪断/refresh 竞态），一次失败即禁用的旧行为
  // 会误杀健康账号（P0-1：13 个 disabled 号全是误判）。3 次连续才判死：容忍偶发抖动，
 diff --git a/internal/pool/modelcooldown_test.go b/internal/pool/modelcooldown_test.go
-index 83f499a..98c32df 100644
+index bb5091f..8bcd380 100644
 --- a/internal/pool/modelcooldown_test.go
 +++ b/internal/pool/modelcooldown_test.go
-@@ -754,6 +754,82 @@ func TestBlockModelClear6004NotClearedByPrefix(t *testing.T) {
+@@ -756,6 +756,82 @@ func TestBlockModelClear6004NotClearedByPrefix(t *testing.T) {
  	}
  }
  
@@ -198,10 +198,10 @@ index 83f499a..98c32df 100644
  func TestBlockModelBackoffPickSkips(t *testing.T) {
  	withNoPickGap(t)
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 121f286..9c3d177 100644
+index 3ab8186..890e469 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -1125,8 +1125,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1128,8 +1128,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			continue
  		}
  		h.cfg.Pool.NoteSuccess(acct.UID)
@@ -212,7 +212,7 @@ index 121f286..9c3d177 100644
  		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
  		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
  		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-@@ -1299,10 +1299,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
+@@ -1302,10 +1302,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
  //
  // 十条路径，各司其职：
  //   - ErrHardCredit → CooldownUntilTomorrow4AM：即时硬冷却到次日 04:00（等签到恢复）。
@@ -228,7 +228,7 @@ index 121f286..9c3d177 100644
  //   - ErrWafBlock → 账号级软冷却（WAF 403 修复 P0-1）：**不 Disable**——WAF 403 是
  //     IP/指纹维频控信号（报告 §6：双账号 403 后账号本身健康），罚过即走、到期自愈。
  //     时长优先 Retry-After 头（P1-2）；缺失按 wafCooldownBase(60s) 起 · 2^softStreak
-@@ -1367,18 +1368,33 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+@@ -1370,18 +1371,33 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
  		// 统一对齐上游重置时间（重构核心）：只要 body 带「将在 … 重置」，无论业务
  		// code 是 6004 还是 11140 rate-limiting 等形态，都精确冷却到该墙钟、绝不
  		// softStreak 指数堆加。
@@ -358,10 +358,10 @@ index 58d3412..bf46b75 100644
  // （notFoundCooldown），不取 soft_rate 的 600s 基数，也不受其配置值影响，且不参与
  // softStreak 指数退避（404 是偶发路径缺失，不是限流信号，不该因 404 升级惩罚，
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 2193900..1f32e12 100644
+index f69339f..9b8c7a9 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
-@@ -364,6 +364,28 @@ func IsModelRateLimit(body string) bool {
+@@ -366,6 +366,28 @@ func IsModelRateLimit(body string) bool {
  	return reModelRateLimit.MatchString(body)
  }
  
