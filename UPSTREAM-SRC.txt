@@ -4,5 +4,5 @@
 维护者留存并继续维护。许可为 MIT（见 LICENSE，版权归原作者）——再分发请保留
 LICENSE 与版权声明。
 
-打包说明：0072 billing stable device headers; 0073 refresh single-flight + 12153 disk fallback + failure trace
-打包时间：2026-12-08 16:12:48
+打包说明：Fix tool-result notices and request-level 11148 handling
+打包时间：2026-12-09 17:47:44
