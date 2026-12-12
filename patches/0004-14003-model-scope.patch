@@ -198,10 +198,10 @@ index bb5091f..8bcd380 100644
  func TestBlockModelBackoffPickSkips(t *testing.T) {
  	withNoPickGap(t)
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 3ab8186..890e469 100644
+index a70690f..730c07d 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -1128,8 +1128,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1143,8 +1143,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			continue
  		}
  		h.cfg.Pool.NoteSuccess(acct.UID)
@@ -212,7 +212,7 @@ index 3ab8186..890e469 100644
  		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
  		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
  		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-@@ -1302,10 +1302,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
+@@ -1317,10 +1317,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
  //
  // 十条路径，各司其职：
  //   - ErrHardCredit → CooldownUntilTomorrow4AM：即时硬冷却到次日 04:00（等签到恢复）。
@@ -228,7 +228,7 @@ index 3ab8186..890e469 100644
  //   - ErrWafBlock → 账号级软冷却（WAF 403 修复 P0-1）：**不 Disable**——WAF 403 是
  //     IP/指纹维频控信号（报告 §6：双账号 403 后账号本身健康），罚过即走、到期自愈。
  //     时长优先 Retry-After 头（P1-2）；缺失按 wafCooldownBase(60s) 起 · 2^softStreak
-@@ -1370,18 +1371,33 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+@@ -1387,18 +1388,33 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
  		// 统一对齐上游重置时间（重构核心）：只要 body 带「将在 … 重置」，无论业务
  		// code 是 6004 还是 11140 rate-limiting 等形态，都精确冷却到该墙钟、绝不
  		// softStreak 指数堆加。
@@ -358,10 +358,10 @@ index 58d3412..bf46b75 100644
  // （notFoundCooldown），不取 soft_rate 的 600s 基数，也不受其配置值影响，且不参与
  // softStreak 指数退避（404 是偶发路径缺失，不是限流信号，不该因 404 升级惩罚，
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index f69339f..9b8c7a9 100644
+index 99147b3..eebab3f 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
-@@ -366,6 +366,28 @@ func IsModelRateLimit(body string) bool {
+@@ -385,6 +385,28 @@ func IsModelRateLimit(body string) bool {
  	return reModelRateLimit.MatchString(body)
  }
  
@@ -391,10 +391,10 @@ index f69339f..9b8c7a9 100644
  const modelBlockCode = "11102"
  
 diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
-index 6165e4c..fe2a540 100644
+index 1a7b2fc..36d40ce 100644
 --- a/internal/upstream/client_test.go
 +++ b/internal/upstream/client_test.go
-@@ -316,6 +316,31 @@ func TestIsModelRateLimit(t *testing.T) {
+@@ -319,6 +319,31 @@ func TestIsModelRateLimit(t *testing.T) {
  	}
  }
  

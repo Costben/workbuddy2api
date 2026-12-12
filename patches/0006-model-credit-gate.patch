@@ -345,7 +345,7 @@ index fcc76f8..8abd6ac 100644
  	// 粘性路径同样推进 usedSeq/pickSeq：粘性重度使用的账号在 LRU 兜底
  	// （pick 按 usedSeq 选最旧）眼中不再是"最旧"，与 pick 的严格全序语义对齐
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 890e469..a2d84ef 100644
+index 730c07d..bfe3393 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
 @@ -69,6 +69,10 @@ type Config struct {
