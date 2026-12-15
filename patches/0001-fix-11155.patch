@@ -77,7 +77,7 @@ index 27683c0..4c0df31 100644
  		})
  	}
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 75e96f1..8b261e6 100644
+index 1d94ea5..ccc8c56 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
 @@ -65,6 +65,9 @@ const (

@@ -358,7 +358,7 @@ index 58d3412..bf46b75 100644
  // （notFoundCooldown），不取 soft_rate 的 600s 基数，也不受其配置值影响，且不参与
  // softStreak 指数退避（404 是偶发路径缺失，不是限流信号，不该因 404 升级惩罚，
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 99147b3..eebab3f 100644
+index c27fa55..b79922f 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
 @@ -385,6 +385,28 @@ func IsModelRateLimit(body string) bool {
