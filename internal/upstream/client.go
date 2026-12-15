@@ -867,6 +867,11 @@ type Client struct {
 	// 只压 chat：refresh/checkin/billing 的请求体都在几 KB 量级，压了纯耗 CPU。
 	GzipBody bool
 
+	// DisableDeviceHeaders 关闭账号级稳定设备头 X-Machine-ID / X-Session-ID
+	// （issue #516 的 A/B 开关）。默认 false（照旧注入）；对账排查时设为 true，
+	// 观察设备头是否是上游风控/批量作废的触发特征。
+	DisableDeviceHeaders bool
+
 	// refreshMu/refreshInFlight 同账号刷新单飞（issue:RT 一次性轮换）：
 	// WorkBuddy 的 refreshToken 是**一次性**的，同账号并发 refresh 会把同一个 RT
 	// 重复送上游，第二条必然撞 12153（invalid_grant: refresh token revoked）→ 整条
@@ -2207,6 +2212,11 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain 
 		return 0, CreditBuckets{}, err
 	}
 	for _, acct := range resp.Response.Data.Accounts {
+		// 资源点包（CapacityUnit=point，如「Buddy AI体验版资源点包」）不是
+		// 对话积分，不能计入余额与分桶（issue #534，与面板同口径）。
+		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
+			continue
+		}
 		r, _, _ := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2249,6 +2259,8 @@ type userResourceResp struct {
 				CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 				CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 				CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+				CapacityUnit        string `json:"CapacityUnit"`
+				OriginUnit          string `json:"OriginUnit"`
 			} `json:"Accounts"`
 		} `json:"Data"`
 	} `json:"Response"`
@@ -2290,7 +2302,12 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
+	packs = 0
 	for _, acct := range resp.Response.Data.Accounts {
+		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
+			continue
+		}
+		packs++
 		r, u, s := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2303,7 +2320,6 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 		used += u
 		size += s
 	}
-	packs = len(resp.Response.Data.Accounts)
 	// TotalDosage 作 size 下限（历史口径：已消耗的不该比总剂量小）。
 	if size > 0 {
 		if derived := size - remain; derived > used {
@@ -2317,6 +2333,19 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 		}
 	}
 	return remain, used, size, packs, nil
+}
+
+// isCreditPackage 判断套餐是否为对话积分（CapacityUnit/OriginUnit = credits）。
+// 字段缺失/为空按 credits 兼容旧响应；point 等其它单位不计入积分（issue #534）。
+func isCreditPackage(capacityUnit, originUnit string) bool {
+	unit := strings.TrimSpace(capacityUnit)
+	if unit == "" {
+		unit = strings.TrimSpace(originUnit)
+	}
+	if unit == "" {
+		return true
+	}
+	return strings.EqualFold(unit, "credits")
 }
 
 // respAccount 供 packageRemainUsed 解析的套餐字段（与 cmd/credit resourcePackage 同构）。

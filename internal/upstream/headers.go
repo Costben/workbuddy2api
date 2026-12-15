@@ -184,7 +184,7 @@ func deriveAccountStableID(uid, purpose string) string {
 // 防多号被上游按设备指纹缺失/漂移关联风控。uid 为空时不注入（匿名请求无设备
 // 标识，上游不要求）。
 func (c *Client) injectAccountStableHeaders(req *http.Request, a *auth.Auth) {
-	if a == nil || a.UID == "" {
+	if a == nil || a.UID == "" || (c != nil && c.DisableDeviceHeaders) {
 		return
 	}
 	req.Header.Set("X-Machine-ID", deriveAccountStableID(a.UID, "machine"))
