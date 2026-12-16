@@ -2345,7 +2345,7 @@ func isCreditPackage(capacityUnit, originUnit string) bool {
 	if unit == "" {
 		return true
 	}
-	return strings.EqualFold(unit, "credits")
+	return strings.EqualFold(unit, "credits") || strings.EqualFold(unit, "credit")
 }
 
 // respAccount 供 packageRemainUsed 解析的套餐字段（与 cmd/credit resourcePackage 同构）。

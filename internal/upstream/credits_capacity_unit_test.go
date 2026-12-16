@@ -53,3 +53,20 @@ func TestResourceMissingUnitStillCounted(t *testing.T) {
 		t.Errorf("remain=%d packs=%d want 42/1", remain, packs)
 	}
 }
+
+// 国际版 Bonus Pack 返回单数 "credit"，必须计入对话积分。
+func TestResourceCountsSingularCreditPackages(t *testing.T) {
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		return mkDetailedResp(
+			`{"PackageName":"Free Plan Subscription","CapacityUnit":"credits","OriginUnit":"credits","CycleCapacitySize":100,"CycleCapacityRemain":100},` +
+				`{"PackageName":"Bonus Pack","CapacityUnit":"credit","OriginUnit":"credit","CycleCapacitySize":30,"CycleCapacityRemain":30}`), nil
+	})
+	a := &auth.Auth{AccessToken: "at", UID: "u1"}
+	remain, _, _, packs, err := c.ResourceSummary(a)
+	if err != nil {
+		t.Fatalf("ResourceSummary: %v", err)
+	}
+	if remain != 130 || packs != 2 {
+		t.Errorf("remain=%d packs=%d want 130/2", remain, packs)
+	}
+}

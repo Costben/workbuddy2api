@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"workbuddy2api/internal/auth"
@@ -59,6 +60,9 @@ type Config struct {
 	PromptMode string
 	// PromptText custom 模式下注入的系统提示词文本（来自 config.PromptText）。
 	PromptText string
+
+	// CrossRealm 裸模型跨域负载均衡模式："off"（默认，裸名走 cn）/ "merge"（双域合池）/ "cn_first"（国内优先溢出国际）。
+	CrossRealm string
 
 	// GlobalEnabled global realm 路由开关（config global.enabled，缺省 true）。
 	// handler 侧第三道闸（与 main 注入 auth 开关、upstream.GlobalEnabled 呼应）：
@@ -116,6 +120,9 @@ type Handler struct {
 	// largeUsed 最近承接过大上下文请求的号（uid → 时刻），见 LargeRequestBytes。
 	largeMu   sync.Mutex
 	largeUsed map[string][]time.Time
+
+	cnCatalogRefreshing atomic.Bool
+	glCatalogRefreshing atomic.Bool
 }
 
 // largeExclusions 返回「LargeRequestCooldown 窗口内已承接过大请求」的号集合，
@@ -642,7 +649,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// realm 前缀解析（D6）：model 名可能带 "[realm:]" 前缀。剥出 realm + bareModel，
 	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
-	realm, bareModel := resolveModel(peek.Model)
+	realm, bareModel, crossMode := h.ResolveEffectiveModel(peek.Model)
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
@@ -862,10 +869,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			acct = h.cfg.Pool.PickExcludingForRealm(pickTried, bareModel, realm)
+			acct = h.pickForEffectiveRealm(pickTried, bareModel, realm, crossMode)
 			if acct == nil && (rotateMode || budgetMode) {
 				// 所有号都在大请求窗口内：退化普通轮换，避免直接 503。
-				acct = h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
+				acct = h.pickForEffectiveRealm(tried, bareModel, realm, crossMode)
 			}
 		}
 		// 记账在选号之后统一做：粘性路径同样要计数，否则「一直粘同一个号」永远不会
@@ -1672,4 +1679,128 @@ func (h *Handler) hintOf(kind upstream.ErrKind, body, bareModel string, hasImage
 		msg = uerr.Msg
 	}
 	return upstream.GatewayHint(kind, msg, h.hintContext(bareModel, hasImage))
+}
+
+func (h *Handler) crossRealmMode() string {
+	switch strings.ToLower(strings.TrimSpace(h.cfg.CrossRealm)) {
+	case "merge":
+		return "merge"
+	case "cn_first":
+		return "cn_first"
+	default:
+		return "off"
+	}
+}
+
+func (h *Handler) dynamicModelsSnapshot() ([]upstream.ModelInfo, bool) {
+	dynamicModelsCache.RLock()
+	defer dynamicModelsCache.RUnlock()
+	if len(dynamicModelsCache.ids) == 0 {
+		return nil, false
+	}
+	return dynamicModelsCache.ids, time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL
+}
+
+// WarmCatalogs 预热国内/国际模型目录缓存（供启动异步预热与测试使用）。
+func (h *Handler) WarmCatalogs() {
+	if h.cfg.Upstream == nil {
+		return
+	}
+	_ = h.fetchDynamicModels()
+	if h.cfg.GlobalEnabled {
+		_, _ = h.fetchGlobalModels()
+	}
+}
+
+func (h *Handler) realmHasModel(realm, bare string) bool {
+	if bare == "" || h.cfg.Upstream == nil {
+		return false
+	}
+	switch realm {
+	case "cn":
+		models, fresh := h.dynamicModelsSnapshot()
+		if !fresh && h.cnCatalogRefreshing.CompareAndSwap(false, true) {
+			go func() {
+				defer h.cnCatalogRefreshing.Store(false)
+				_ = h.fetchDynamicModels()
+			}()
+		}
+		for _, mi := range models {
+			if mi.ID == bare {
+				return true
+			}
+		}
+		return false
+	case "global":
+		if !h.cfg.GlobalEnabled {
+			return false
+		}
+		ids, fresh := h.cfg.Upstream.GlobalModelNamesSnapshot()
+		if !fresh && h.glCatalogRefreshing.CompareAndSwap(false, true) {
+			go func() {
+				defer h.glCatalogRefreshing.Store(false)
+				_, _ = h.fetchGlobalModels()
+			}()
+		}
+		for _, id := range ids {
+			if id == bare {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// ResolveEffectiveModel 解析模型应走的目标域：显式 cn:/global: 保持钉死；裸名在启用跨域合池时按两域目录判定。
+func (h *Handler) ResolveEffectiveModel(model string) (realm, bare, crossMode string) {
+	idx := strings.IndexByte(model, ':')
+	if idx >= 0 {
+		prefix := model[:idx]
+		if prefix == "cn" || prefix == "global" {
+			return prefix, model[idx+1:], ""
+		}
+	}
+	bare = model
+	mode := h.crossRealmMode()
+	if mode == "off" || !h.cfg.GlobalEnabled || bare == "" {
+		return "cn", bare, ""
+	}
+	cnHas := h.realmHasModel("cn", bare)
+	glHas := h.realmHasModel("global", bare)
+	switch {
+	case cnHas && glHas:
+		return "", bare, mode
+	case glHas:
+		return "global", bare, ""
+	default:
+		return "cn", bare, ""
+	}
+}
+
+func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm string) bool {
+	for _, uid := range h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm) {
+		if !tried[uid] {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) pickForEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) *auth.Auth {
+	if crossMode == "cn_first" {
+		if h.hasUntriedAvailable(tried, bareModel, "cn") {
+			if acct := h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "cn"); acct != nil {
+				return acct
+			}
+		}
+		if h.hasUntriedAvailable(tried, bareModel, "global") {
+			if acct := h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "global"); acct != nil {
+				return acct
+			}
+		}
+		return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "")
+	}
+	return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
 }

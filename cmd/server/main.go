@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -113,6 +114,7 @@ func main() {
 	if _, ok := store.(redisstore.Noop); !ok {
 		redisMode = "upstash"
 	}
+	var handlerPtr atomic.Pointer[server.Handler]
 	if cfg.SessionSticky.Enabled {
 		sessRouter = session.New(session.Config{
 			TTL:        cfg.SessionTTL,
@@ -121,9 +123,19 @@ func main() {
 			Available:  p.AvailableUIDs,
 			// 按模型的可用性口径：绑定号在当前模型被 6004 限额时重分配，
 			// 而不是被钉在这个号上反复失败。
-			// realm 感知闭包：带前缀模型名按 realm 过滤可用账号（跨 realm 不泄漏，
-			// 见 wiring.go）；裸名走 cn（现状零回归）。
-			AvailableForModel: realmAwareAvailableForModel(p),
+			AvailableForModel: func(model string) []string {
+				if cur := handlerPtr.Load(); cur != nil {
+					realm, bare, crossMode := cur.ResolveEffectiveModel(model)
+					if crossMode == "cn_first" {
+						if cn := p.AvailableUIDsForModelRealm(bare, "cn"); len(cn) > 0 {
+							return cn
+						}
+						return p.AvailableUIDsForModelRealm(bare, "global")
+					}
+					return p.AvailableUIDsForModelRealm(bare, realm)
+				}
+				return realmAwareAvailableForModel(p)(model)
+			},
 			// 首绑按三因子权重分配（issue #265）：粘性命中即定，若首绑仍按哈希取模，
 			// 「快过期积分优先消耗」这条池权重在默认配置下就永远轮不到——带会话标识的
 			// 请求首轮绑定后滚动续期，压根走不到 Pool.pick。
@@ -274,6 +286,7 @@ func main() {
 	}
 
 	h := server.NewHandler(server.Config{
+		CrossRealm:               cfg.Pool.CrossRealm,
 		Pool:                     p,
 		Upstream:                 up,
 		APIKey:                   cfg.APIKey,
@@ -296,6 +309,10 @@ func main() {
 		// 模型级积分门槛（SG 只从余额够的号里选），与账号级 credit_floor 正交。
 		ModelCreditGate: cfg.Pool.ModelCreditGate,
 	})
+	handlerPtr.Store(h)
+	if cfg.Pool.CrossRealm != "off" {
+		go h.WarmCatalogs()
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
