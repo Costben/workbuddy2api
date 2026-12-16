@@ -1,8 +1,8 @@
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index 90fd4b5..a17d875 100644
+index c065f2a..7d39380 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -204,6 +204,12 @@ func main() {
+@@ -216,6 +216,12 @@ func main() {
  	if scheduleSeed == "" {
  		scheduleSeed = cfg.AuthDir
  	}
@@ -15,7 +15,7 @@ index 90fd4b5..a17d875 100644
  	sch := scheduler.New(scheduler.Config{
  		AccountDelayMinSeconds: cfg.Schedule.AccountDelayMinSeconds,
  		AccountDelayMaxSeconds: cfg.Schedule.AccountDelayMaxSeconds,
-@@ -225,6 +231,8 @@ func main() {
+@@ -237,6 +243,8 @@ func main() {
  		KeepaliveDisabled:      !cfg.Schedule.KeepaliveEnabled,
  		SchoolDisabled:         !cfg.Schedule.SchoolEnabled,
  		CatDisabled:            !cfg.Schedule.CatEnabled,
@@ -24,7 +24,7 @@ index 90fd4b5..a17d875 100644
  	})
  	switch {
  	case !cfg.Schedule.CheckinEnabled:
-@@ -259,6 +267,11 @@ func main() {
+@@ -271,6 +279,11 @@ func main() {
  	} else {
  		log.Printf("夜猫子任务已启用：%v 点（task_runner.py ALL --yes --only black_cat）", cfg.Schedule.CatHours)
  	}
@@ -35,8 +35,8 @@ index 90fd4b5..a17d875 100644
 +	}
  
  	h := server.NewHandler(server.Config{
- 		Pool:                     p,
-@@ -285,6 +298,9 @@ func main() {
+ 		CrossRealm:               cfg.Pool.CrossRealm,
+@@ -302,6 +315,9 @@ func main() {
  	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
  	defer stop()
  	go sch.Run(ctx)
