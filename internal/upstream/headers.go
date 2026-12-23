@@ -33,6 +33,13 @@ const (
 
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
+
+	// 官方 WorkBuddy AI 桌面端 5.12.5 国际版签到抓包（2026-12-16）的完整画像。
+	// 版本号、Chrome、Electron 必须成套使用：通用默认是 5.11.3，只替换旧版本号
+	// 会拼出「5.11.3 + 5.12.5 的 Chromium/Electron」这种自相矛盾的客户端指纹。
+	globalCheckinClientVersion   = "5.12.5"
+	globalCheckinChromeVersion   = "138.0.7204.251"
+	globalCheckinElectronVersion = "37.10.3"
 )
 
 // originRefererFor 按账号 realm 返回 Origin/Referer 基础域：
@@ -468,6 +475,52 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	}
 	// 设备风控头：billing 域（report/travel/balance/checkin）同样注入（见 resolveDeviceToken）。
 	c.injectDeviceToken(req, a)
+}
+
+// CheckinHeaders 签到域请求头。
+//
+// 国内版沿用 BillingHeaders（现状零回归）；国际版按 2026-12-16 官方 WorkBuddy AI
+// 5.12.5 桌面端抓包构造：完整桌面 UA + X-Client-Version/Platform/Product +
+// 每次独立的 X-Request-ID（32 位 hex），不再附加通用请求里的 Origin/Referer/
+// X-CodeBuddy-Request 等头。2026-12-16 实测该形态 POST
+// https://www.workbuddy.ai/v2/billing/meter/daily-checkin 返回 200 code=0。
+func (c *Client) CheckinHeaders(req *http.Request, a *auth.Auth) {
+	if !c.globalOn(a) {
+		c.BillingHeaders(req, a)
+		return
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+	if a.UID != "" {
+		req.Header.Set("X-User-Id", a.UID)
+	}
+	if a.EnterpriseID != "" {
+		req.Header.Set("X-Enterprise-Id", a.EnterpriseID)
+		req.Header.Set("X-Tenant-Id", a.EnterpriseID)
+	}
+	if d := a.DomainValue(); d != "" {
+		req.Header.Set("X-Domain", d)
+	}
+	ver := globalCheckinClientVersion
+	if c != nil && c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	} else if c.billingUA() != "" {
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/"+
+			ver+" workbuddy-ai/"+ver+" Chrome/"+globalCheckinChromeVersion+" Electron/"+globalCheckinElectronVersion+" Safari/537.36")
+	}
+	req.Header.Set("X-Request-ID", session.NewMessageID())
+	req.Header.Set("X-Client-Version", ver)
+	req.Header.Set("X-Client-Platform", "windows")
+	req.Header.Set("X-Client-Product", "workbuddy-ai")
+	// 真实 X-Device-Token 来自官方桌面端 SDK，无法伪造；有则优先使用。
+	// 没有时退回与 chat/BillingHeaders 同源的稳定虚拟设备头，避免同一个账号
+	// 在签到链路「无设备身份」、聊天链路却有稳定指纹，形成设备一致性异常。
+	if tok := c.resolveDeviceToken(a); tok != "" {
+		req.Header.Set("X-Device-Token", tok)
+	} else {
+		c.injectAccountStableHeaders(req, a)
+	}
 }
 
 // RefreshHeaders refresh 端点专属头（X-Refresh-Token 只允许出现在这里）。

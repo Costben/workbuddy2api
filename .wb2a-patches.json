@@ -79,5 +79,7 @@
   "0078-credits-capacity-unit.patch": "7671c6eaf622d9356b9ebb07c2eaeae8ad953b2e4e9475f0fd411d2cde043da7",
   "0079-credits-singular-unit.patch": "a505876067da5753286b79a3311758c868d083b295dfe0605ffa3a527ff1b282",
   "0080-cross-realm-load-balancing.patch": "bec13797b6e1b7fa05449ea94167e3128405187853de1dad46a02b38e08bdbcf",
-  "0081-tool-call-id-stability.patch": "84e1c8e658737628a7d43bd4baed437fdd489e7a34d3fc002332037d0e2555ef"
+  "0081-tool-call-id-stability.patch": "84e1c8e658737628a7d43bd4baed437fdd489e7a34d3fc002332037d0e2555ef",
+  "0082-global-daily-checkin.patch": "7effad642dd6af87c651fcfe34f68213e91c0be5ae053949b56635febe8fd20f",
+  "0083-checkin-safety-hardening.patch": "cd45add0284a1258b1b93f03e0be7c3325a949257a62eb3f85dd19229ce3f8cd"
 }

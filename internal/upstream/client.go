@@ -1149,10 +1149,10 @@ func (c *Client) billingBase(a *auth.Auth) string {
 // billing 域端点路径（billingBase + path）。balance/checkin 与 report（report.go）同域，
 // 统一走 billingJSON 发请求。
 const (
-	billingMeterPath   = "/billing/meter/get-user-resource"    // global 首选（R9：国际版无 /v2 前缀）
-	dailyCheckinPath   = "/billing/meter/daily-checkin"        // global 首选
+	billingMeterPath   = "/billing/meter/get-user-resource"    // global 余额首选（R9：国际版无 /v2 前缀）
+	dailyCheckinPath   = "/billing/meter/daily-checkin"        // 旧候选，仅 global 兜底
 	billingMeterPathV2 = "/v2/billing/meter/get-user-resource" // CN 现状 / global fallback
-	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"
+	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"     // CN 与 global 签到首选
 )
 
 // billingMeterPaths 按 realm 返回 billing/meter 域路径候选序列：
@@ -1166,10 +1166,14 @@ func (c *Client) billingMeterPaths(a *auth.Auth) []string {
 	return []string{billingMeterPathV2}
 }
 
-// checkinMeterPaths 同上，针对 daily-checkin。
+// checkinMeterPaths 针对 daily-checkin。
+//
+// 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版桌面端抓包确认：签到实际调用
+// POST https://www.workbuddy.ai/v2/billing/meter/daily-checkin（带 /v2），
+// 成功后业务码 code=0。因此 global 也以 /v2 为首选，旧无前缀路径只留作 404 兜底。
 func (c *Client) checkinMeterPaths(a *auth.Auth) []string {
 	if c.globalOn(a) {
-		return []string{dailyCheckinPath, dailyCheckinPathV2}
+		return []string{dailyCheckinPathV2, dailyCheckinPath}
 	}
 	return []string{dailyCheckinPathV2}
 }
@@ -2155,11 +2159,17 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 }
 
 // billingMeterJSON 按 realm 候选路径发 billing/meter 域请求，ErrNotFound 时换下一候选路径
-// （global：/billing/meter/* → /v2/billing/meter/*；cn：单路径 /v2/billing/meter/* 现状）。
+// （余额：global /billing/meter/* → /v2/billing/meter/*；签到：global /v2 → 旧无前缀兜底；
+// cn：单路径 /v2/billing/meter/* 现状）。
 func (c *Client) billingMeterJSON(a *auth.Auth, paths []string, method string, body any) (json.RawMessage, error) {
+	return c.billingMeterJSONWithHeaders(a, paths, method, body, c.BillingHeaders)
+}
+
+func (c *Client) billingMeterJSONWithHeaders(a *auth.Auth, paths []string, method string, body any,
+	setHeaders func(*http.Request, *auth.Auth)) (json.RawMessage, error) {
 	var lastErr error
 	for i, p := range paths {
-		data, err := c.billingJSON(a, method, p, body)
+		data, err := c.billingJSONWithHeaders(a, method, p, body, setHeaders)
 		if err != nil {
 			lastErr = err
 			var ue *Error
@@ -2390,8 +2400,10 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
 }
 
 // DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg 区分。
+// 国际版与国内版都支持；国际版走 /v2 路径与官方桌面端签到头（CheckinHeaders）。
 func (c *Client) DailyCheckin(a *auth.Auth) error {
-	_, err := c.billingMeterJSON(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{})
+	_, err := c.billingMeterJSONWithHeaders(a, c.checkinMeterPaths(a), http.MethodPost,
+		map[string]any{}, c.CheckinHeaders)
 	return err
 }
 
