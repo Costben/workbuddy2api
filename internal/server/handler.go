@@ -70,6 +70,11 @@ type Config struct {
 	// （modelList 不列 global 名单）。
 	GlobalEnabled bool
 
+	// ModelsHidden / ModelsAllowed 模型黑名单与白名单（config models.hidden/allowed）。
+	// 裸名作用于两域，cn:/global: 只作用于对应域；Allowed 为空表示不启用。
+	ModelsHidden  []string
+	ModelsAllowed []string
+
 	// AdminEnabled 运维管理端点开关（config admin.enabled，默认 false）。
 	// 关闭时 /admin/* 一律 404（而非 403——不向外暴露"这里存在管理面"）。
 	AdminEnabled bool
@@ -123,6 +128,15 @@ type Handler struct {
 
 	cnCatalogRefreshing atomic.Bool
 	glCatalogRefreshing atomic.Bool
+
+	// 视频任务台账与重启后的有界探测器。
+	videoLedger *videoTaskStore
+	videoProbe  taskProber
+
+	// 模型访问控制快照（启动时归一化；聊天、模型列表与媒体入口共用）。
+	modelHidden    map[string]struct{}
+	modelAllowed   map[string]struct{}
+	modelAllowlist bool
 }
 
 // largeExclusions 返回「LargeRequestCooldown 窗口内已承接过大请求」的号集合，
@@ -212,8 +226,26 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.PromptMode == "" {
 		cfg.PromptMode = "passthrough" // 缺省 passthrough：透传客户端原始 system
 	}
-	h := &Handler{cfg: cfg, mux: http.NewServeMux(), largeUsed: make(map[string][]time.Time)}
+	allowed, allowlist := normalizeAllowedModels(cfg.ModelsAllowed)
+	h := &Handler{
+		cfg:            cfg,
+		mux:            http.NewServeMux(),
+		largeUsed:      make(map[string][]time.Time),
+		videoLedger:    newVideoTaskStore(),
+		videoProbe:     newTaskProber(videoProbeConfig),
+		modelHidden:    normalizeHiddenModels(cfg.ModelsHidden),
+		modelAllowed:   allowed,
+		modelAllowlist: allowlist,
+	}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
+	// 媒体生成端点：与 chat 同鉴权面，但走独立上游通道与计费时机。
+	h.mux.HandleFunc("POST /v1/images/generations", h.withAuth(func(w http.ResponseWriter, r *http.Request) { h.images(w, r, false) }))
+	h.mux.HandleFunc("POST /v1/images/edits", h.withAuth(func(w http.ResponseWriter, r *http.Request) { h.images(w, r, true) }))
+	h.mux.HandleFunc("POST /v1/videos", h.withAuth(h.videos))
+	h.mux.HandleFunc("POST /v1/videos/generations", h.withAuth(h.videos))
+	h.mux.HandleFunc("POST /v1/videos/tasks", h.withAuth(h.videoTasks))
+	h.mux.HandleFunc("GET /v1/videos/{task_id}", h.withAuth(h.videoTask))
+	h.mux.HandleFunc("GET /v1/videos/{task_id}/content", h.withAuth(h.videoContent))
 	// agenttool web search 透传（0057）：与 chat 同鉴权面；账号池轮转 +
 	// 15001 搜索配额软冷却（见 tool_search.go）。
 	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.toolSearch))
@@ -458,6 +490,51 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 	return entry
 }
 
+// generationModelEntries 把被 nonChatModel 剔出对话列表的图片/视频模型单列。
+// 只使用最近一次目录解析的旁路留存，不额外请求上游，也不编造上下文能力。
+func (h *Handler) generationModelEntries() []map[string]any {
+	if h.cfg.Upstream == nil {
+		return nil
+	}
+	realms := []string{"cn"}
+	if h.cfg.GlobalEnabled {
+		realms = append(realms, "global")
+	}
+	var out []map[string]any
+	for _, realm := range realms {
+		for _, mi := range h.cfg.Upstream.GenerationModels(realm) {
+			kind := mi.GenerationKind
+			if kind != "image" && kind != "video" {
+				continue
+			}
+			if !h.allowedModel(realm, mi.ID) || h.hiddenModel(realm, mi.ID) {
+				continue
+			}
+			entry := map[string]any{
+				"id":       realm + ":" + mi.ID,
+				"object":   "model",
+				"created":  1753600000,
+				"owned_by": "workbuddy",
+			}
+			if kind == "video" {
+				entry["video_generation"] = true
+				entry["modalities"] = map[string]any{
+					"input":  []string{"text"},
+					"output": []string{"video"},
+				}
+			} else {
+				entry["image_generation"] = true
+				entry["modalities"] = map[string]any{
+					"input":  []string{"text", "image"},
+					"output": []string{"image"},
+				}
+			}
+			out = append(out, applyModelInfoFields(entry, mi))
+		}
+	}
+	return out
+}
+
 // modelList 动态获取模型列表并包装成 OpenAI 格式（含 context_length）。
 // CN 模型输出统一加 "cn:" 前缀（gateway 路由协议，与 resolveModel 对称）。
 // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底；
@@ -465,6 +542,9 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 func (h *Handler) modelList() []map[string]any {
 	out := make([]map[string]any, 0)
 	for _, mi := range h.fetchDynamicModels() {
+		if !h.allowedModel("cn", mi.ID) || h.hiddenModel("cn", mi.ID) {
+			continue
+		}
 		entry := map[string]any{
 			"id":       "cn:" + mi.ID,
 			"object":   "model",
@@ -510,6 +590,9 @@ func (h *Handler) modelList() []map[string]any {
 		}
 		globalEfforts, globalDefaults := h.cfg.Upstream.GlobalEffortSnapshot()
 		for _, id := range globalIDs {
+			if !h.allowedModel("global", id) || h.hiddenModel("global", id) {
+				continue
+			}
 			entry := map[string]any{
 				"id":       "global:" + id,
 				"object":   "model",
@@ -539,6 +622,7 @@ func (h *Handler) modelList() []map[string]any {
 			out = append(out, entry)
 		}
 	}
+	out = append(out, h.generationModelEntries()...)
 	return out
 }
 
@@ -654,6 +738,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
 	defer st.done()
+
+	if !h.allowedModel(realm, bareModel) {
+		st.status = http.StatusBadRequest
+		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", "model is not in the gateway allowlist, try another model")
+		return
+	}
+	if h.hiddenModel(realm, bareModel) {
+		st.status = http.StatusBadRequest
+		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", "model is hidden by gateway configuration, try another model")
+		return
+	}
 
 	tried := map[string]bool{}
 	var lastErr error
@@ -1767,8 +1862,8 @@ func (h *Handler) ResolveEffectiveModel(model string) (realm, bare, crossMode st
 	if mode == "off" || !h.cfg.GlobalEnabled || bare == "" {
 		return "cn", bare, ""
 	}
-	cnHas := h.realmHasModel("cn", bare)
-	glHas := h.realmHasModel("global", bare)
+	cnHas := h.allowedModel("cn", bare) && !h.hiddenModel("cn", bare) && h.realmHasModel("cn", bare)
+	glHas := h.allowedModel("global", bare) && !h.hiddenModel("global", bare) && h.realmHasModel("global", bare)
 	switch {
 	case cnHas && glHas:
 		return "", bare, mode

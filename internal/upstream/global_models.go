@@ -158,13 +158,22 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 	if len(efforts) > 0 || len(defaults) > 0 {
 		c.storeEfforts("global", efforts, defaults)
 	}
+	// 媒体生成模型从对话名单剔除，并在旁路目录单独保留。
+	c.stashGenerationModels("global", infos)
 
 	// 成功：探测结果去重。names/infos 均落缓存；倍率等选号敏感字段只透出展示，
-	// 不注入 costTier（§3.D2 不变）。
+	// 不注入 costTier（§3.D2 不变）。对象目录里带媒体 tags 的条目不进对话名单。
+	infoByID := make(map[string]ModelInfo, len(infos))
+	for _, mi := range infos {
+		infoByID[mi.ID] = mi
+	}
 	seen := make(map[string]bool, len(names))
 	merged := make([]string, 0, len(names))
 	for _, id := range names {
 		if id == "" || seen[id] {
+			continue
+		}
+		if mi, ok := infoByID[id]; ok && nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
 			continue
 		}
 		seen[id] = true

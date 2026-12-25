@@ -77,6 +77,12 @@ type Config struct {
 		BillingBase string `json:"billing_base"`
 	} `json:"global"`
 
+	// Models 模型访问控制。裸名作用于两域，cn:/global: 只作用于对应域。
+	Models struct {
+		Hidden  []string `json:"hidden"`  // 黑名单：列表隐藏 + 点名拒绝
+		Allowed []string `json:"allowed"` // 白名单：空=不启用；非空时仅允许列表内模型
+	} `json:"models"`
+
 	Upstream struct {
 		// TimeoutSeconds 短 RPC（refresh/checkin/balance/FetchModels）总时长上限，默认 120。
 		TimeoutSeconds int `json:"timeout_seconds"`

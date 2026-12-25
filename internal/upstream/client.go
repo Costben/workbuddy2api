@@ -859,6 +859,13 @@ type Client struct {
 	// 见 global_models.go。按实例持有，测试新建 Client 即隔离。
 	globalModels fetchGlobalModelsCache
 
+	// imageModels/imageCharges 是媒体生成模型的旁路目录与分档实扣观测。
+	// 模型按实例隔离；实扣为内存态，重启清零，长期账本仍由 pool.ModelCosts 负责。
+	imageMu       sync.Mutex
+	imageModels   map[string][]ModelInfo
+	imageChargeMu sync.Mutex
+	imageCharges  map[string]ImageChargeAgg
+
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	SanitizeFingerprints bool
 
@@ -1840,6 +1847,8 @@ type ModelInfo struct {
 	MaxAllowedSize    int64    // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
 	ReasoningEffort   string   // reasoning.effort 推理模式（与 supportedEfforts 数组不同源）
 	ReasoningSummary  string   // reasoning.summary 推理摘要模式（如 "auto"）
+	// GenerationKind 媒体生成类型（image/video），由目录旁路留存设置。
+	GenerationKind string
 }
 
 // dynModelEntry 上游模型目录（CN /console 与 global /v2 同构）的单条模型解析形态，
@@ -1924,7 +1933,8 @@ func (c *Client) modelsPath(a *auth.Auth) string {
 // 来源：harness buddy.ts:547-555。三类规则：
 //   - id 前缀 nes-/completion-/codewise-：嵌入/补全/代码专用模型，选了报 code=11102。
 //   - maxOutputTokens ≤ 256：tiny 输出非对话模型。
-//   - tags 含 text-to-image：图片生成模型，非本网关用途。
+//   - tags 含 text-to-image / image-to-image / text-to-video / image-to-video：
+//     媒体生成模型，不能作为对话模型列出。
 func nonChatModel(id string, maxOutputTokens int64, tags []string) bool {
 	id = strings.ToLower(strings.TrimSpace(id))
 	for _, p := range [...]string{"nes-", "completion-", "codewise-"} {
@@ -1935,12 +1945,20 @@ func nonChatModel(id string, maxOutputTokens int64, tags []string) bool {
 	if maxOutputTokens > 0 && maxOutputTokens <= 256 {
 		return true
 	}
+	return generationKind(tags) != ""
+}
+
+// generationKind 从 tags 判媒体生成类型（空串 = 非生成模型）。
+func generationKind(tags []string) string {
 	for _, t := range tags {
-		if t == "text-to-image" {
-			return true
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "text-to-image", "image-to-image":
+			return "image"
+		case "text-to-video", "image-to-video":
+			return "video"
 		}
 	}
-	return false
+	return ""
 }
 
 // FetchModels 调上游动态模型接口（CN 侧；global 账号按 modelsPath 走 /v2，v3 补充
@@ -2081,16 +2099,20 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 	if len(cliIDs) == 0 {
 		return nil, fmt.Errorf("no cli agent models found")
 	}
-	// dynMap 收集模型字段；nonChatModel 过滤在写入 dynMap 前执行，
-	// 确保非对话条目（nes-/completion-/codewise- 前缀、maxOutputTokens≤256、
-	// tags 含 text-to-image）根本不进返回列表（来源：harness buddy.ts:547-555）。
+	// 媒体模型在过滤前旁路留存，供 /v1/models 单列；对话列表仍由 nonChatModel 剔除。
+	allInfos := make([]ModelInfo, 0, len(env.Data.Models))
 	dynMap := make(map[string]dynModelEntry, len(env.Data.Models))
 	for _, m := range env.Data.Models {
+		if m.ID == "" || m.Disabled {
+			continue
+		}
+		allInfos = append(allInfos, m.modelInfo())
 		if nonChatModel(m.ID, m.MaxOutputTokens, m.Tags) {
 			continue
 		}
 		dynMap[m.ID] = m
 	}
+	c.stashGenerationModels(a.Realm(), allInfos)
 	out := make([]ModelInfo, 0, len(cliIDs))
 	for _, id := range cliIDs {
 		m, ok := dynMap[id]
@@ -2145,6 +2167,8 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 	if len(names) == 0 {
 		return nil, fmt.Errorf("v3 config empty list")
 	}
+	// 媒体模型先留存，再按对话口径过滤；窄表没有 tags 时不猜测。
+	c.stashGenerationModels(a.Realm(), infos)
 	// v3 面全量 models 不经 agents[cli] 过滤，nes-/completion-/codewise- 嵨补全/图片
 	// 生成等非对话条目（企业端点的 nonChatModel 口径）同样要挡在目录外——
 	// 这里按同一 nonChatModel 规则过滤（selected ID 会选模型报 code=11102）。

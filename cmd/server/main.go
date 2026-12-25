@@ -304,6 +304,9 @@ func main() {
 		PromptText:               cfg.PromptText,
 		// global realm 开关（handler 侧第三道闸：modelList 据此决定是否列 global 名单）。
 		GlobalEnabled: cfg.Global.Enabled,
+		// 模型白名单/黑名单：聊天、模型列表与媒体入口共用同一判定。
+		ModelsHidden:  cfg.Models.Hidden,
+		ModelsAllowed: cfg.Models.Allowed,
 		// 运维管理端点开关（config admin.enabled，默认 false）。
 		AdminEnabled: cfg.Admin.Enabled,
 		// 模型级积分门槛（SG 只从余额够的号里选），与账号级 credit_floor 正交。
