@@ -82,5 +82,6 @@
   "0081-tool-call-id-stability.patch": "84e1c8e658737628a7d43bd4baed437fdd489e7a34d3fc002332037d0e2555ef",
   "0082-global-daily-checkin.patch": "7effad642dd6af87c651fcfe34f68213e91c0be5ae053949b56635febe8fd20f",
   "0083-checkin-safety-hardening.patch": "cd45add0284a1258b1b93f03e0be7c3325a949257a62eb3f85dd19229ce3f8cd",
-  "0084-media-generation.patch": "475b76975c4858dbfa9537669f585caa493b39a187ee98ecf6ffee24ba48ebc0"
+  "0084-media-generation.patch": "475b76975c4858dbfa9537669f585caa493b39a187ee98ecf6ffee24ba48ebc0",
+  "0085-stop-string-retry-disabled.patch": "865e74d60a001bcd0736fb31fb8b1e3530315a18740c51704428a287b1476b13"
 }

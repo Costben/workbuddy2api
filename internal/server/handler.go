@@ -1206,6 +1206,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadRequest
 				return
 			}
+			// 上游明确声明 retry_policy.retry=false 的参数错误：换账号不会改变
+			// 请求体，立即 400 透传原文，不轮转、不罚号（issue #577）。
+			if kind == upstream.ErrBadParams && upstream.RetryDisabled(respBody) {
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				fail(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "request parameters were rejected by the upstream service"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "invalid_request", msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
+				return
+			}
 			// 11133「Invalid request parameters」：上游对**请求本身**的拒绝（如 Kimi 系
 			// 模型要求工具 schema 里 enum 必须带 type，缺了整单 400）。同一 body 换任何
 			// 账号都会得到同一个 400 —— 轮转只会把无效请求放大 MaxRotate 倍，而
