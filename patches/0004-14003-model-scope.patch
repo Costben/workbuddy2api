@@ -198,10 +198,10 @@ index bb5091f..8bcd380 100644
  func TestBlockModelBackoffPickSkips(t *testing.T) {
  	withNoPickGap(t)
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index b5d916a..45b1b67 100644
+index e2ca67c..b273a16 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -1150,8 +1150,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1245,8 +1245,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			continue
  		}
  		h.cfg.Pool.NoteSuccess(acct.UID)
@@ -212,7 +212,7 @@ index b5d916a..45b1b67 100644
  		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
  		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
  		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-@@ -1324,10 +1324,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
+@@ -1419,10 +1419,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
  //
  // 十条路径，各司其职：
  //   - ErrHardCredit → CooldownUntilTomorrow4AM：即时硬冷却到次日 04:00（等签到恢复）。
@@ -228,7 +228,7 @@ index b5d916a..45b1b67 100644
  //   - ErrWafBlock → 账号级软冷却（WAF 403 修复 P0-1）：**不 Disable**——WAF 403 是
  //     IP/指纹维频控信号（报告 §6：双账号 403 后账号本身健康），罚过即走、到期自愈。
  //     时长优先 Retry-After 头（P1-2）；缺失按 wafCooldownBase(60s) 起 · 2^softStreak
-@@ -1394,18 +1395,33 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+@@ -1489,18 +1490,33 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
  		// 统一对齐上游重置时间（重构核心）：只要 body 带「将在 … 重置」，无论业务
  		// code 是 6004 还是 11140 rate-limiting 等形态，都精确冷却到该墙钟、绝不
  		// softStreak 指数堆加。
@@ -358,7 +358,7 @@ index 58d3412..bf46b75 100644
  // （notFoundCooldown），不取 soft_rate 的 600s 基数，也不受其配置值影响，且不参与
  // softStreak 指数退避（404 是偶发路径缺失，不是限流信号，不该因 404 升级惩罚，
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 94846b6..ac79d5c 100644
+index 0b329b4..f99b52e 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
 @@ -385,6 +385,28 @@ func IsModelRateLimit(body string) bool {
@@ -391,7 +391,7 @@ index 94846b6..ac79d5c 100644
  const modelBlockCode = "11102"
  
 diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
-index 1a7b2fc..36d40ce 100644
+index adc0324..efdb4d7 100644
 --- a/internal/upstream/client_test.go
 +++ b/internal/upstream/client_test.go
 @@ -319,6 +319,31 @@ func TestIsModelRateLimit(t *testing.T) {

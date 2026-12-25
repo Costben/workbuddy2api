@@ -1,5 +1,5 @@
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index c065f2a..7d39380 100644
+index 92aec7b..4d87b0e 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
 @@ -216,6 +216,12 @@ func main() {
@@ -36,7 +36,7 @@ index c065f2a..7d39380 100644
  
  	h := server.NewHandler(server.Config{
  		CrossRealm:               cfg.Pool.CrossRealm,
-@@ -302,6 +315,9 @@ func main() {
+@@ -305,6 +318,9 @@ func main() {
  	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
  	defer stop()
  	go sch.Run(ctx)
@@ -149,10 +149,10 @@ index 9ddbf78..4669440 100644
  	// 仅「带解析时间 6004」触发的模型级独立冷却（modelCooldowns 未到期条目）时非空，
  	// 每模型一行；运维据此看到"账号 A 的模型 X 还在限额中，预计 Z 时间恢复"。到期即消失（零回归）。
 diff --git a/internal/pool/state.go b/internal/pool/state.go
-index f5f1d9d..fcc76f8 100644
+index b13115f..98eda16 100644
 --- a/internal/pool/state.go
 +++ b/internal/pool/state.go
-@@ -508,6 +508,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
+@@ -522,6 +522,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
  		Realm:      e.a.Realm(),
  		Nickname:   e.a.Nickname,
  		Credits:    e.credits,
@@ -372,7 +372,7 @@ index 0000000..ac69108
 +	}
 +}
 diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
-index eef4479..de91843 100644
+index ec30caf..2c4ff3b 100644
 --- a/internal/scheduler/scheduler.go
 +++ b/internal/scheduler/scheduler.go
 @@ -57,6 +57,12 @@ type Config struct {

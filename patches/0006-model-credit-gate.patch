@@ -1,8 +1,8 @@
 diff --git a/cmd/server/config.go b/cmd/server/config.go
-index c4729bb..f6ae56b 100644
+index ee35ab9..97c9c4e 100644
 --- a/cmd/server/config.go
 +++ b/cmd/server/config.go
-@@ -198,6 +198,12 @@ type Config struct {
+@@ -204,6 +204,12 @@ type Config struct {
  		// 错误策略）。默认 "30m"（≤48 次/天/模型）；"0" 关停（完全回到现状行为）；
  		// 空值回落默认。
  		CostExploreInterval string `json:"cost_explore_interval"`
@@ -15,7 +15,7 @@ index c4729bb..f6ae56b 100644
  	} `json:"pool"`
  
  	SessionSticky struct {
-@@ -512,6 +518,21 @@ func (c *Config) normalize() error {
+@@ -518,6 +524,21 @@ func (c *Config) normalize() error {
  	default:
  		return fmt.Errorf("pool.cross_realm: 不支持的模式 %q（只能是 off/merge/cn_first）", c.Pool.CrossRealm)
  	}
@@ -38,11 +38,11 @@ index c4729bb..f6ae56b 100644
  		return fmt.Errorf("session_sticky.ttl: %w", err)
  	}
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index 7d39380..4488584 100644
+index 4d87b0e..3936802 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -306,6 +306,8 @@ func main() {
- 		GlobalEnabled: cfg.Global.Enabled,
+@@ -309,6 +309,8 @@ func main() {
+ 		ModelsAllowed: cfg.Models.Allowed,
  		// 运维管理端点开关（config admin.enabled，默认 false）。
  		AdminEnabled: cfg.Admin.Enabled,
 +		// 模型级积分门槛（SG 只从余额够的号里选），与账号级 credit_floor 正交。
@@ -318,10 +318,10 @@ index 66d536c..02ab7d0 100644
  // issue #136）。0 = 关停（完全回到现状行为）；正值覆盖默认 30m。
  // 注意：与 SetSoftRateMax「非正值保留默认」不同，0 在这里是**合法值**（关停开关，
 diff --git a/internal/pool/state.go b/internal/pool/state.go
-index fcc76f8..8abd6ac 100644
+index 98eda16..850b4e7 100644
 --- a/internal/pool/state.go
 +++ b/internal/pool/state.go
-@@ -374,6 +374,11 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+@@ -388,6 +388,11 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
  	if !p.creditFloorOKLocked(e) {
  		return nil
  	}
@@ -334,10 +334,10 @@ index fcc76f8..8abd6ac 100644
  	// 粘性路径同样推进 usedSeq/pickSeq：粘性重度使用的账号在 LRU 兜底
  	// （pick 按 usedSeq 选最旧）眼中不再是"最旧"，与 pick 的严格全序语义对齐
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 45b1b67..72abdcc 100644
+index b273a16..a7d8422 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -73,6 +73,10 @@ type Config struct {
+@@ -78,6 +78,10 @@ type Config struct {
  	// AdminEnabled 运维管理端点开关（config admin.enabled，默认 false）。
  	// 关闭时 /admin/* 一律 404（而非 403——不向外暴露"这里存在管理面"）。
  	AdminEnabled bool
@@ -348,7 +348,7 @@ index 45b1b67..72abdcc 100644
  }
  
  // notFoundCooldown 上游 404 的固定短冷却时长。
-@@ -195,6 +199,7 @@ func NewHandler(cfg Config) *Handler {
+@@ -209,6 +213,7 @@ func NewHandler(cfg Config) *Handler {
  	}
  	if cfg.Pool != nil {
  		cfg.Pool.SetCreditFloor(cfg.CreditFloor)
