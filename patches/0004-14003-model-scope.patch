@@ -198,10 +198,10 @@ index bb5091f..8bcd380 100644
  func TestBlockModelBackoffPickSkips(t *testing.T) {
  	withNoPickGap(t)
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index e2ca67c..b273a16 100644
+index ad1e7aa..c9d8980 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -1245,8 +1245,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1259,8 +1259,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			continue
  		}
  		h.cfg.Pool.NoteSuccess(acct.UID)
@@ -212,7 +212,7 @@ index e2ca67c..b273a16 100644
  		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
  		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
  		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-@@ -1419,10 +1419,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
+@@ -1433,10 +1433,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
  //
  // 十条路径，各司其职：
  //   - ErrHardCredit → CooldownUntilTomorrow4AM：即时硬冷却到次日 04:00（等签到恢复）。
@@ -228,7 +228,7 @@ index e2ca67c..b273a16 100644
  //   - ErrWafBlock → 账号级软冷却（WAF 403 修复 P0-1）：**不 Disable**——WAF 403 是
  //     IP/指纹维频控信号（报告 §6：双账号 403 后账号本身健康），罚过即走、到期自愈。
  //     时长优先 Retry-After 头（P1-2）；缺失按 wafCooldownBase(60s) 起 · 2^softStreak
-@@ -1489,18 +1490,33 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+@@ -1503,18 +1504,33 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
  		// 统一对齐上游重置时间（重构核心）：只要 body 带「将在 … 重置」，无论业务
  		// code 是 6004 还是 11140 rate-limiting 等形态，都精确冷却到该墙钟、绝不
  		// softStreak 指数堆加。
@@ -266,10 +266,10 @@ index e2ca67c..b273a16 100644
  		// 与重置墙钟同一对齐语义）。头优先于「有界退避」，但**低于** body 重置文案
  		// （上方已 return）——文案是上游更权威的口径（WAF 403 报告 §2.1：intl CLI
 diff --git a/internal/server/handler_test.go b/internal/server/handler_test.go
-index 58d3412..bf46b75 100644
+index a926807..e6891ae 100644
 --- a/internal/server/handler_test.go
 +++ b/internal/server/handler_test.go
-@@ -753,6 +753,87 @@ func TestApplyErrorPolicySoftRateResetTime11140(t *testing.T) {
+@@ -785,6 +785,87 @@ func TestApplyErrorPolicySoftRateResetTime11140(t *testing.T) {
  	}
  }
  

@@ -1,8 +1,8 @@
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index cbd39c4..9ccd446 100644
+index a98e056..8a2ad0f 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -1590,6 +1590,12 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+@@ -1604,6 +1604,12 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
  	case upstream.ErrUnsupportedContent:
  		// 11101 unsupported content type（input_audio / video 等）：同样是请求内容
  		// 决定的错误（issue #530）。零动作，chatCompletions 已 fail-fast 透传。

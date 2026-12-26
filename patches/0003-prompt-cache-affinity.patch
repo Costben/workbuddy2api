@@ -347,7 +347,7 @@ index 0000000..5714ef8
 +	}
 +}
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 9ccd446..e2ca67c 100644
+index 8a2ad0f..ad1e7aa 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
 @@ -47,6 +47,8 @@ type Config struct {
