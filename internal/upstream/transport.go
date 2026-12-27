@@ -197,7 +197,7 @@ func normalizeProxyURL(raw string) (*url.URL, error) {
 	}
 	u, err := url.Parse(v)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy address: %w", err)
+		return nil, fmt.Errorf("invalid proxy address")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "socks5", "socks5h", "http", "https":
@@ -205,8 +205,8 @@ func normalizeProxyURL(raw string) (*url.URL, error) {
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q (want http/https/socks5/socks5h)", u.Scheme)
 	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("proxy address has no host: %q", v)
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("proxy address has no host")
 	}
 	return u, nil
 }
@@ -232,9 +232,9 @@ func TransportFor(name string) (*http.Transport, error) {
 	if !ok {
 		if known == 0 {
 			return nil, fmt.Errorf("账号绑定了出口线路 %q，但上游没有配置任何线路"+
-				"（config.json 的 proxies 段）", name)
+				"（config.json 的 proxies 段），请检查线路是否已启用", name)
 		}
-		return nil, fmt.Errorf("未知的出口线路 %q（config.json 的 proxies 里没有它）", name)
+		return nil, fmt.Errorf("未知的出口线路 %q（config.json 的 proxies 中未配置或已停用）", name)
 	}
 	if cached != nil {
 		return cached, nil
@@ -265,12 +265,23 @@ func TransportFor(name string) (*http.Transport, error) {
 			tr.Proxy = http.ProxyURL(u)
 		}
 	}
+	return cacheRouteTransport(name, addr, tr)
+}
+
+// 构造连接池时不持锁。若配置在此期间更换，不能把旧池写回新表。
+func cacheRouteTransport(name, addr string, tr *http.Transport) (*http.Transport, error) {
 	routes.mu.Lock()
+	defer routes.mu.Unlock()
+	if routes.table[name] != addr {
+		return nil, fmt.Errorf("出口线路 %q 已变更，请重试", name)
+	}
+	if cached := routes.cache[name]; cached != nil {
+		return cached, nil
+	}
 	if routes.cache == nil {
 		routes.cache = map[string]*http.Transport{}
 	}
 	routes.cache[name] = tr
-	routes.mu.Unlock()
 	return tr, nil
 }
 

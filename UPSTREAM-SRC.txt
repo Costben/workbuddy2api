@@ -4,5 +4,5 @@
 维护者留存并继续维护。许可为 MIT（见 LICENSE，版权归原作者）——再分发请保留
 LICENSE 与版权声明。
 
-打包说明：兼容 stop 字符串参数并对 retry_policy.retry=false 参数错误快速返回 400
-打包时间：2026-12-25 19:44:50
+打包说明：Support weighted, disabled and legacy proxy entries consistently during reload and CLI usage (#594)
+打包时间：2026-12-27 12:49:28

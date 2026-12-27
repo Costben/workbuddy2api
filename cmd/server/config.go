@@ -340,7 +340,7 @@ func applyEnv(c *Config) {
 		c.ReasoningAsContent = &on
 	}
 	if v := strings.TrimSpace(os.Getenv("WB2A_PROXIES")); v != "" {
-		var table map[string]string
+		var table ProxyTable
 		if err := json.Unmarshal([]byte(v), &table); err == nil {
 			c.Proxies = table
 		}
@@ -452,15 +452,16 @@ func (c *Config) normalize() error {
 			}
 			u, err := url.Parse(v)
 			if err != nil {
-				return fmt.Errorf("proxies[%s]: %w", n, err)
+				// url.Parse 的错误包含原始地址，可能带有认证信息。
+				return fmt.Errorf("proxies[%s]: 地址格式错误", n)
 			}
 			switch strings.ToLower(u.Scheme) {
 			case "http", "https", "socks5", "socks5h":
 			default:
 				return fmt.Errorf("proxies[%s]: 不支持的协议 %q（只能是 http/https/socks5/socks5h）", n, u.Scheme)
 			}
-			if u.Host == "" {
-				return fmt.Errorf("proxies[%s]: 地址缺少主机名（%q）", n, v)
+			if u.Hostname() == "" {
+				return fmt.Errorf("proxies[%s]: 地址缺少主机名", n)
 			}
 			clean[n] = v
 		}
