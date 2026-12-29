@@ -1,9 +1,9 @@
 diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
-index b74c198..517bc0c 100644
+index 3c44f89..6153843 100644
 --- a/internal/pool/cooldown.go
 +++ b/internal/pool/cooldown.go
-@@ -108,6 +108,59 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
- 	}
+@@ -129,6 +129,59 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
+ 	p.dirty.Store(true)
  }
  
 +// ModelBusyReasonPrefix 14003「Model busy」在 pool.modelCooldowns 里的 reason 前缀。
@@ -19,14 +19,14 @@ index b74c198..517bc0c 100644
 +//   - base 起按 Hits 指数退避（×2^min(hits-1, modelBusyShift)），封顶 modelBusyMaxTTL；
 +//   - 已在冷却中再次命中不延长（兜底探测不堆冷却）；
 +//   - 该模型请求成功由 BlockModelClear 清除。
-+func (p *Pool) CooldownSoftForModelBackoff(uid, model string, base time.Duration, reason string) {
++func (p *Pool) CooldownSoftForModelBackoff(uid, model string, base time.Duration, reason string, scope ...ReplyScope) {
 +	if uid == "" || model == "" {
 +		return
 +	}
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
-+	e, ok := p.byUID[uid]
-+	if !ok {
++	e := p.cooldownTargetLocked(uid, scope)
++	if e == nil {
 +		return
 +	}
 +	if base <= 0 {
@@ -62,7 +62,7 @@ index b74c198..517bc0c 100644
  // BlockModelBackoff 11102「该后端无此模型」的 (账号, 模型) 负缓存入口（handler.applyErrorPolicy
  // 调用）。复用 modelCooldowns 机制（不新建平行状态）：写 modelCooldowns[model]，Until 为指数退避
  // TTL，选号侧 healthyForModel 自动对该账号避开该模型。
-@@ -155,10 +208,13 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
+@@ -184,10 +237,13 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string, scope ...ReplyScope)
  	p.dirty.Store(true)
  }
  
@@ -77,10 +77,10 @@ index b74c198..517bc0c 100644
 +//
 +// 不碰 6004 独立冷却表——6004 有自身上游重置墙钟语义，成功不该抹掉（见 NoteSuccess 注释）。
 +// reason 前缀判定区分三者：11102 / 14003 条目可清，6004 条目保留。
- func (p *Pool) BlockModelClear(uid, model string) {
+ func (p *Pool) BlockModelClear(uid, model string, scope ...ReplyScope) {
  	if uid == "" || model == "" {
  		return
-@@ -170,7 +226,7 @@ func (p *Pool) BlockModelClear(uid, model string) {
+@@ -199,7 +255,7 @@ func (p *Pool) BlockModelClear(uid, model string, scope ...ReplyScope) {
  		return
  	}
  	mc, exists := e.modelCooldowns[model]
@@ -88,12 +88,22 @@ index b74c198..517bc0c 100644
 +	if !exists || (!strings.HasPrefix(mc.Reason, "11102") && !strings.HasPrefix(mc.Reason, ModelBusyReasonPrefix)) {
  		return
  	}
- 	delete(e.modelCooldowns, model)
+ 	clearModelBlock(e, model, mc, time.Now())
+@@ -343,7 +399,8 @@ func (e *entry) creditCooling(now time.Time) bool {
+ 
+ func (mc modelCooldown) blockActive(now time.Time) bool {
+ 	return mc.Until.After(now) && (mc.Hits > 0 ||
+-		strings.HasPrefix(mc.Reason, "11102") || strings.HasPrefix(mc.Reason, "11158"))
++		strings.HasPrefix(mc.Reason, "11102") || strings.HasPrefix(mc.Reason, "11158") ||
++		strings.HasPrefix(mc.Reason, ModelBusyReasonPrefix))
+ }
+ 
+ func clearModelBlock(e *entry, model string, mc modelCooldown, now time.Time) {
 diff --git a/internal/pool/entry.go b/internal/pool/entry.go
-index fd04bc2..9ddbf78 100644
+index bde5896..2f3a0a5 100644
 --- a/internal/pool/entry.go
 +++ b/internal/pool/entry.go
-@@ -590,6 +590,16 @@ const (
+@@ -611,6 +611,16 @@ const (
  	modelBlockShift   = 6 // 2^6=64 倍后封顶：2m×64>10m，实际封顶锚定 10m
  )
  
@@ -198,21 +208,19 @@ index bb5091f..8bcd380 100644
  func TestBlockModelBackoffPickSkips(t *testing.T) {
  	withNoPickGap(t)
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index ad1e7aa..c9d8980 100644
+index 44cf3bb..492fb28 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -1259,8 +1259,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1325,7 +1325,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			}
  			continue
  		}
- 		h.cfg.Pool.NoteSuccess(acct.UID)
--		// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
--		// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
-+		// 11102/14003 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
-+		// BlockModelClear 按 reason 前缀识别，只清 11102/14003 条目、不碰 6004 独立冷却。
- 		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
- 		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
- 		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-@@ -1433,10 +1433,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
+-		// HTTP 200 可能只有错误帧。读完响应后才记成功、解除 11102 负缓存和写粘性。
++		// HTTP 200 可能只有错误帧。读完响应后才记成功、解除 11102/14003 负缓存和写粘性。
+ 		noteSuccess := func() {
+ 			h.cfg.Pool.NoteSuccessFor(acct, origin.current)
+ 			if h.cfg.Pool.AuthByUID(acct.UID) != acct || !origin.current() {
+@@ -1524,10 +1524,11 @@ func rotateBackoff(i int, ctx context.Context) bool {
  //
  // 十条路径，各司其职：
  //   - ErrHardCredit → CooldownUntilTomorrow4AM：即时硬冷却到次日 04:00（等签到恢复）。
@@ -228,7 +236,7 @@ index ad1e7aa..c9d8980 100644
  //   - ErrWafBlock → 账号级软冷却（WAF 403 修复 P0-1）：**不 Disable**——WAF 403 是
  //     IP/指纹维频控信号（报告 §6：双账号 403 后账号本身健康），罚过即走、到期自愈。
  //     时长优先 Retry-After 头（P1-2）；缺失按 wafCooldownBase(60s) 起 · 2^softStreak
-@@ -1503,18 +1504,33 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+@@ -1592,18 +1593,41 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
  		// 统一对齐上游重置时间（重构核心）：只要 body 带「将在 … 重置」，无论业务
  		// code 是 6004 还是 11140 rate-limiting 等形态，都精确冷却到该墙钟、绝不
  		// softStreak 指数堆加。
@@ -240,36 +248,44 @@ index ad1e7aa..c9d8980 100644
 +		//     明确让客户端 switch models，不能按账号级封死 SG 等其它模型）。
 +		//   - 账号级（其余）→ CooldownSoftRate：写账号级 until，不产生模型豁免
  		//     （普通账号级限流不该因切模型绕过）。
- 		if resetAt, ok := upstream.ParseRateReset(body); ok {
- 			if upstream.IsModelRateLimit(body) {
- 				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, "6004 model rate limit")
+ 		if resetAt := rateReset(body, uerr); !resetAt.IsZero() {
+ 			if model != "" && (upstream.IsModelRateLimit(body) || (uerr != nil && uerr.Code == "6004")) {
+ 				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, "6004 model rate limit", scope...)
  				return
  			}
 +			if upstream.IsModelBusy(body) {
-+				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, upstream.ModelBusyReason)
++				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, upstream.ModelBusyReason, scope...)
 +				return
 +			}
- 			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, resetAt, "429 rate limit")
+ 			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, resetAt, "429 rate limit", scope...)
  			return
  		}
 +		// 14003 无重置文案：只锁触发模型的短退避（60s 起、封顶 10m），
 +		// 免费 flash 繁忙时 SG 等其它模型仍可选；有 Retry-After 头时对齐该时刻。
 +		if upstream.IsModelBusy(body) {
 +			if uerr != nil && uerr.RetryAfter > 0 {
-+				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, time.Now().Add(uerr.RetryAfter), model, upstream.ModelBusyReason)
++				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, time.Now().Add(uerr.RetryAfter), model, upstream.ModelBusyReason, scope...)
 +			} else {
-+				h.cfg.Pool.CooldownSoftForModelBackoff(uid, model, 0, upstream.ModelBusyReason)
++				h.cfg.Pool.CooldownSoftForModelBackoff(uid, model, 0, upstream.ModelBusyReason, scope...)
 +			}
 +			return
 +		}
- 		// P1-2：body 无重置文案但带 Retry-After 头 → 冷却到该时刻（不做指数堆加，
- 		// 与重置墙钟同一对齐语义）。头优先于「有界退避」，但**低于** body 重置文案
- 		// （上方已 return）——文案是上游更权威的口径（WAF 403 报告 §2.1：intl CLI
++		// P1-2：body 无重置文案但带 Retry-After 头 → 冷却到该时刻（不做指数堆加，
++		// 与重置墙钟同一对齐语义）。头优先于「有界退避」，但**低于** body 重置文案
++		// （上方已 return）——文案是上游更权威的口径（WAF 403 报告 §2.1：intl CLI
++		// 同序，Retry-After 也只在无重置文案时兜底）。
++		if uerr != nil && uerr.RetryAfter > 0 {
++			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, time.Now().Add(uerr.RetryAfter), "429 rate limit (retry-after)", scope...)
++			return
++		}
+ 		// 无重置时间 → 账号级有界退避（soft_rate 基数起、softStreak 翻倍、封顶
+ 		// soft_rate_max）；已在冷却中的兜底探测不翻倍（见 CooldownSoftRate）。
+ 		h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, time.Time{}, "429 rate limit", scope...)
 diff --git a/internal/server/handler_test.go b/internal/server/handler_test.go
-index a926807..e6891ae 100644
+index 7d55cb5..3b2804b 100644
 --- a/internal/server/handler_test.go
 +++ b/internal/server/handler_test.go
-@@ -785,6 +785,87 @@ func TestApplyErrorPolicySoftRateResetTime11140(t *testing.T) {
+@@ -764,6 +764,88 @@ func TestApplyErrorPolicySoftRateResetTime11140(t *testing.T) {
  	}
  }
  
@@ -324,8 +340,9 @@ index a926807..e6891ae 100644
 +	rec := httptest.NewRecorder()
 +	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 +		strings.NewReader(`{"model":"deepseek-v4.1-flash","messages":[]}`)))
-+	if rec.Code != 200 {
-+		t.Fatalf("code=%d body=%s (want 200 after rotate to good)", rec.Code, rec.Body)
++	// 上游已统一对 429 停止换号重发（StopsReplay），此处只验证 14003 的模型级作用域。
++	if rec.Code != http.StatusTooManyRequests {
++		t.Fatalf("code=%d body=%s (want 429 passthrough)", rec.Code, rec.Body)
 +	}
 +
 +	st, _ := p.Status("bad")
@@ -358,11 +375,11 @@ index a926807..e6891ae 100644
  // （notFoundCooldown），不取 soft_rate 的 600s 基数，也不受其配置值影响，且不参与
  // softStreak 指数退避（404 是偶发路径缺失，不是限流信号，不该因 404 升级惩罚，
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 0b329b4..f99b52e 100644
+index 55b7601..e0e17d2 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
-@@ -385,6 +385,28 @@ func IsModelRateLimit(body string) bool {
- 	return reModelRateLimit.MatchString(body)
+@@ -394,6 +394,28 @@ func IsModelRateLimit(body string) bool {
+ 	return strings.Contains(body, modelRateLimitCode) && readErrorSignals(body).code == modelRateLimitCode
  }
  
 +// modelBusyCode 明确指向「模型繁忙」的业务 code。上游 14003 的文案是
@@ -391,7 +408,7 @@ index 0b329b4..f99b52e 100644
  const modelBlockCode = "11102"
  
 diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
-index adc0324..efdb4d7 100644
+index 7afd4f1..975a947 100644
 --- a/internal/upstream/client_test.go
 +++ b/internal/upstream/client_test.go
 @@ -319,6 +319,31 @@ func TestIsModelRateLimit(t *testing.T) {

@@ -1,8 +1,8 @@
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index 92aec7b..4d87b0e 100644
+index d757752..2f95904 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -216,6 +216,12 @@ func main() {
+@@ -217,6 +217,12 @@ func main() {
  	if scheduleSeed == "" {
  		scheduleSeed = cfg.AuthDir
  	}
@@ -15,7 +15,7 @@ index 92aec7b..4d87b0e 100644
  	sch := scheduler.New(scheduler.Config{
  		AccountDelayMinSeconds: cfg.Schedule.AccountDelayMinSeconds,
  		AccountDelayMaxSeconds: cfg.Schedule.AccountDelayMaxSeconds,
-@@ -237,6 +243,8 @@ func main() {
+@@ -238,6 +244,8 @@ func main() {
  		KeepaliveDisabled:      !cfg.Schedule.KeepaliveEnabled,
  		SchoolDisabled:         !cfg.Schedule.SchoolEnabled,
  		CatDisabled:            !cfg.Schedule.CatEnabled,
@@ -24,7 +24,7 @@ index 92aec7b..4d87b0e 100644
  	})
  	switch {
  	case !cfg.Schedule.CheckinEnabled:
-@@ -271,6 +279,11 @@ func main() {
+@@ -272,6 +280,11 @@ func main() {
  	} else {
  		log.Printf("夜猫子任务已启用：%v 点（task_runner.py ALL --yes --only black_cat）", cfg.Schedule.CatHours)
  	}
@@ -36,7 +36,7 @@ index 92aec7b..4d87b0e 100644
  
  	h := server.NewHandler(server.Config{
  		CrossRealm:               cfg.Pool.CrossRealm,
-@@ -305,6 +318,9 @@ func main() {
+@@ -308,6 +321,9 @@ func main() {
  	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
  	defer stop()
  	go sch.Run(ctx)
@@ -47,7 +47,7 @@ index 92aec7b..4d87b0e 100644
  	srv := &http.Server{
  		Addr:              cfg.Listen,
 diff --git a/config.example.json b/config.example.json
-index b036732..032db11 100644
+index e42a656..aa6da14 100644
 --- a/config.example.json
 +++ b/config.example.json
 @@ -33,7 +33,9 @@
@@ -134,13 +134,13 @@ index 73ac8cd..de31874 100644
  //
  // 为什么不用 `[-1]` 之类的哨兵值表意"禁用"：非法小时被静默吞掉时，用户以为关掉了签到，
 diff --git a/internal/pool/entry.go b/internal/pool/entry.go
-index 9ddbf78..4669440 100644
+index 2f3a0a5..32d4334 100644
 --- a/internal/pool/entry.go
 +++ b/internal/pool/entry.go
-@@ -43,6 +43,10 @@ type Status struct {
- 	Until         time.Time          `json:"until,omitempty"`
- 	Reason        string             `json:"reason,omitempty"`
+@@ -48,6 +48,10 @@ type Status struct {
  	SoftStreak    int                `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
+ 	// 版本配置暂不可路由，独立于账号停用和冷却。
+ 	RealmUnavailable bool `json:"realm_unavailable,omitempty"`
 +	// CreditsExpiring 快过期积分子集（到期窗口内，见 ExpiringSoonWindow）。
 +	// 与 credits 一起透出：选号权重把「快过期占比」当独立强权重项，只看 credits
 +	// 无法解释「为什么总选这个号」。
@@ -149,19 +149,19 @@ index 9ddbf78..4669440 100644
  	// 仅「带解析时间 6004」触发的模型级独立冷却（modelCooldowns 未到期条目）时非空，
  	// 每模型一行；运维据此看到"账号 A 的模型 X 还在限额中，预计 Z 时间恢复"。到期即消失（零回归）。
 diff --git a/internal/pool/state.go b/internal/pool/state.go
-index b13115f..98eda16 100644
+index 2c55b70..d039991 100644
 --- a/internal/pool/state.go
 +++ b/internal/pool/state.go
-@@ -522,6 +522,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
- 		Realm:      e.a.Realm(),
- 		Nickname:   e.a.Nickname,
- 		Credits:    e.credits,
+@@ -657,6 +657,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
+ 		Nickname:         e.a.Nickname,
+ 		Credits:          e.credits,
+ 		CreditReserve:    e.a.CreditReserve,
 +		// 快过期子集与余额同源透出：选号权重里「快过期占比」是独立强权重项，
 +		// 只看 credits 无法解释「为什么总选它」。
 +		CreditsExpiring: e.creditsExpiring,
  		// Cooling 口径含连败降权（degradeUntil）：降权期账号不可选，运维在 /status
  		// 应看到它处于非健康态（CoolRemaining 取三截止最远者，与 healthy 或门同口径）。
- 		Cooling:          now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil) || e.refreshRiskActive(now),
+ 		Cooling:          now.Before(until) || e.refreshRiskActive(now),
 diff --git a/internal/scheduler/billing_test.go b/internal/scheduler/billing_test.go
 new file mode 100644
 index 0000000..ac69108
@@ -372,7 +372,7 @@ index 0000000..ac69108
 +	}
 +}
 diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
-index ec30caf..2c4ff3b 100644
+index 4db00ac..a51a66e 100644
 --- a/internal/scheduler/scheduler.go
 +++ b/internal/scheduler/scheduler.go
 @@ -57,6 +57,12 @@ type Config struct {
@@ -388,7 +388,7 @@ index ec30caf..2c4ff3b 100644
  }
  
  // Scheduler 调度器。
-@@ -373,6 +379,91 @@ func (s *Scheduler) Run(ctx context.Context) {
+@@ -375,6 +381,91 @@ func (s *Scheduler) Run(ctx context.Context) {
  	}
  }
  

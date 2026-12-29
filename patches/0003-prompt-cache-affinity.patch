@@ -1,8 +1,8 @@
 diff --git a/cmd/server/config.go b/cmd/server/config.go
-index 77d5245..ee35ab9 100644
+index 28a171f..bfab68b 100644
 --- a/cmd/server/config.go
 +++ b/cmd/server/config.go
-@@ -207,9 +207,10 @@ type Config struct {
+@@ -204,9 +204,10 @@ type Config struct {
  	} `json:"pool"`
  
  	SessionSticky struct {
@@ -16,7 +16,7 @@ index 77d5245..ee35ab9 100644
  	} `json:"session_sticky"`
  
  	// 解析后
-@@ -224,6 +225,7 @@ type Config struct {
+@@ -221,6 +222,7 @@ type Config struct {
  	LargeRequestCooldownDur     time.Duration `json:"-"`
  	LargeRequestBudgetWindowDur time.Duration `json:"-"`
  	SessionGCInterval           time.Duration `json:"-"`
@@ -24,7 +24,7 @@ index 77d5245..ee35ab9 100644
  	ExpiringSoonDur             time.Duration `json:"-"`
  	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
  	CostExploreIntervalDur time.Duration `json:"-"`
-@@ -282,6 +284,7 @@ func Default() *Config {
+@@ -279,6 +281,7 @@ func Default() *Config {
  	c.SessionSticky.Enabled = true
  	c.SessionSticky.TTL = "30m"
  	c.SessionSticky.GCInterval = "5m"
@@ -32,7 +32,7 @@ index 77d5245..ee35ab9 100644
  	return c
  }
  
-@@ -521,6 +524,12 @@ func (c *Config) normalize() error {
+@@ -533,6 +536,12 @@ func (c *Config) normalize() error {
  	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
  		return fmt.Errorf("session_sticky.gc_interval: %w", err)
  	}
@@ -46,10 +46,10 @@ index 77d5245..ee35ab9 100644
  		c.Pool.BreakerThreshold = 3
  	}
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index 0bdf57f..92aec7b 100644
+index 7b81266..d757752 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -121,6 +121,8 @@ func main() {
+@@ -117,6 +117,8 @@ func main() {
  			GCInterval: cfg.SessionGCInterval,
  			Store:      store,
  			Available:  p.AvailableUIDs,
@@ -58,7 +58,7 @@ index 0bdf57f..92aec7b 100644
  			AvailableForModel: func(model string) []string {
  				if cur := handlerPtr.Load(); cur != nil {
  					realm, bare, crossMode := cur.ResolveEffectiveModel(model)
-@@ -134,7 +136,11 @@ func main() {
+@@ -130,7 +132,11 @@ func main() {
  				}
  				return realmAwareAvailableForModel(p)(model)
  			},
@@ -71,7 +71,7 @@ index 0bdf57f..92aec7b 100644
  		})
  		sessRouter.LoadFromStore() // 启动时从 Redis 恢复粘性（读操作仅此处）
  		sessRouter.StartGC()
-@@ -279,6 +285,7 @@ func main() {
+@@ -280,6 +286,7 @@ func main() {
  		LargeRequestCooldown:     cfg.LargeRequestCooldownDur,
  		LargeRequestBudget:       cfg.Pool.LargeRequestBudget,
  		LargeRequestBudgetWindow: cfg.LargeRequestBudgetWindowDur,
@@ -106,10 +106,10 @@ index 51f762d..f3cff9f 100644
 +	}
 +}
 diff --git a/config.example.json b/config.example.json
-index bbb9a35..b036732 100644
+index edd458c..e42a656 100644
 --- a/config.example.json
 +++ b/config.example.json
-@@ -87,6 +87,7 @@
+@@ -89,6 +89,7 @@
    "session_sticky": {
      "enabled": true,
      "ttl": "30m",
@@ -120,14 +120,15 @@ index bbb9a35..b036732 100644
  }
 diff --git a/internal/pool/sticky.go b/internal/pool/sticky.go
 new file mode 100644
-index 0000000..e91817a
+index 0000000..c46ef9a
 --- /dev/null
 +++ b/internal/pool/sticky.go
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,68 @@
 +package pool
 +
 +import (
 +	"sort"
++	"sync"
 +	"time"
 +
 +	"workbuddy2api/internal/auth"
@@ -141,7 +142,7 @@ index 0000000..e91817a
 +	now := time.Now()
 +	uids := make([]string, 0, len(p.byUID))
 +	for uid, e := range p.byUID {
-+		if (realm == "" || e.a.Realm() == realm) && e.healthyForModel(now, model) {
++		if e.a.RealmAllowed() && (realm == "" || e.a.NativeRealm() == realm) && e.healthyForModel(now, model) {
 +			uids = append(uids, uid)
 +		}
 +	}
@@ -156,7 +157,10 @@ index 0000000..e91817a
 +	defer p.mu.Unlock()
 +	e, ok := p.byUID[uid]
 +	now := time.Now()
-+	if !ok || (realm != "" && e.a.Realm() != realm) || !e.healthyForModel(now, model) {
++	if !ok || !e.a.RealmAllowed() || (realm != "" && e.a.NativeRealm() != realm) || !e.healthyForModel(now, model) {
++		return nil, false
++	}
++	if p.singleAccount && (p.primaryLocked(e.a.NativeRealm()) != e || !e.healthy(now)) {
 +		return nil, false
 +	}
 +	limit := p.inFlightLimit(e)
@@ -173,6 +177,20 @@ index 0000000..e91817a
 +	p.pickSeq++
 +	e.usedSeq = p.pickSeq
 +	return e.a, true
++}
++
++// LeaseHeld wraps an in-flight reservation already acquired for a into a release.
++func (p *Pool) LeaseHeld(a *auth.Auth) func() {
++	if a == nil {
++		return nil
++	}
++	p.mu.RLock()
++	e := p.selectedLocked(a.UID, a)
++	p.mu.RUnlock()
++	if e == nil {
++		return nil
++	}
++	return sync.OnceFunc(func() { p.release(e) })
 +}
 diff --git a/internal/server/cachefix_busy_test.go b/internal/server/cachefix_busy_test.go
 new file mode 100644
@@ -347,7 +365,7 @@ index 0000000..5714ef8
 +	}
 +}
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 8a2ad0f..ad1e7aa 100644
+index ef23b8f..44cf3bb 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
 @@ -47,6 +47,8 @@ type Config struct {
@@ -359,10 +377,10 @@ index 8a2ad0f..ad1e7aa 100644
  	// StickyCount 返回当前粘性会话绑定数（供 /status）；nil 时报告 0。
  	StickyCount func() int
  	// RedisMode 观测字段（"upstash" / "noop"），供 /status 透出。
-@@ -751,12 +753,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
- 	var earliestRateBody string
- 	var earliestRateAt time.Time
- 
+@@ -793,12 +795,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	tried := map[string]bool{}
+ 	var lastErr error
+ 	var lastTransportFailure bool
 -	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 +	// 会话粘性：先取稳定会话头，再取请求体的会话键并解析绑定号。
  	// 按模型解析：同一个会话可能换模型，绑定号若在当前模型上被 6004 限额（对其他模型
@@ -374,7 +392,7 @@ index 8a2ad0f..ad1e7aa 100644
  	// stickyKey 是**粘性专用**键，与 sessKey（会话头族聚合用）分开：
  	// sessKey 为空时（OpenAI 兼容客户端——dsh / Codex 等既无 conversationId 也无
  	// metadata）用首条 user 消息派生会话级 fallback 键，使粘性仍能生效。
-@@ -873,6 +875,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -898,6 +900,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  	//     里塞 conversationId —— #193 的剥离实测证明校验对象是头，body 那个字段不是
  	//     必填项。
  	chatMeta := upstream.ChatMeta{ConversationID: session.ConversationIDForHeaders(body, sessKey)}
@@ -385,12 +403,16 @@ index 8a2ad0f..ad1e7aa 100644
  	if v := r.Header.Get("X-Conversation-Request-ID"); v != "" {
  		chatMeta.ConversationRequestID = v
  	} else if turnKey != "" && sessKey != "" {
-@@ -914,8 +920,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -940,12 +946,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  	for i := 0; i < h.cfg.MaxRotate; i++ {
  		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
  		var acct *auth.Auth
 +		alreadyAcquired := false
- 		if stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+ 		single = single || h.cfg.Pool.SingleAccountEnabled()
+ 		if single && len(tried) > 0 && !routeChanged {
+ 			break
+ 		}
+ 		if !single && stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
 -			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
 +			if h.cfg.StickyWait > 0 {
 +				var waitErr error
@@ -409,18 +431,22 @@ index 8a2ad0f..ad1e7aa 100644
 +			} else {
 +				acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
 +			}
- 			if acct == nil || (realm != "" && acct.Realm() != realm) {
+ 			if acct == nil || (realm != "" && acct.NativeRealm() != realm) {
+ 				acct = nil
  				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
- 				unbindSticky()
-@@ -977,7 +1000,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -991,7 +1014,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  		tried[acct.UID] = true
  
  		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
--		if !h.cfg.Pool.Acquire(acct.UID) {
-+		if !alreadyAcquired && !h.cfg.Pool.Acquire(acct.UID) {
+-		release = h.cfg.Pool.Lease(acct)
++		if alreadyAcquired {
++			release = h.cfg.Pool.LeaseHeld(acct)
++		} else {
++			release = h.cfg.Pool.Lease(acct)
++		}
+ 		if release == nil {
  			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
  			// 满载粘性号再浪费一次粘性命中往返（语义与 fail()/粘性命中-nil 的解绑一致）。
- 			if stickyUID != "" && acct.UID == stickyUID {
 diff --git a/internal/server/sticky_wait.go b/internal/server/sticky_wait.go
 new file mode 100644
 index 0000000..6b2fd84
@@ -612,10 +638,10 @@ index 8fb4ea6..7763d3a 100644
  	uid8 := uid
  	if len(uid8) > 8 {
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 6020ffb..0b329b4 100644
+index 89a754b..55b7601 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
-@@ -1039,7 +1039,7 @@ func (c *Client) chatBase(a *auth.Auth) string {
+@@ -1049,7 +1049,7 @@ func (c *Client) chatBase(a *auth.Auth) string {
  // prepareBody 组装出站请求体（脱敏开关由 Client.SanitizeFingerprints 控制）。
  // 显式传 realm 使 effort 降级按域取桶：CN 探测信息不得作用到 global 请求（C-2）。
  // conversationID 为网关解析出的会话标识（用于 prompt_cache_key 注入的会话段；
@@ -624,7 +650,7 @@ index 6020ffb..0b329b4 100644
  func (c *Client) prepareBody(body []byte, realm, uid, conversationID string) []byte {
  	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
  	if realmKey(realm) == "global" {
-@@ -1500,7 +1500,11 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+@@ -1539,7 +1539,11 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
  	// ensureConsoleSystem 在 prepareBody 后统一套用全局脚本：首条消息非 system 时前置
  	// 兜底 system（防 console 域上游 code 11-128；#119 后 global 出站固定 /v2，
  	// 该兜底保留——上游对 /v2 是否需要 system 无实测反证，删了无回滚路径）。
@@ -634,8 +660,8 @@ index 6020ffb..0b329b4 100644
 +		cacheConversationID = meta.ConversationID
 +	}
 +	prepared := c.prepareBody(body, a.Realm(), a.UID, cacheConversationID)
- 	if c.globalOn(a) {
- 		prepared = ensureConsoleSystem(prepared)
+ 	if prepared == nil && len(body) > 0 {
+ 		return nil, http.StatusBadRequest, nil, errInvalidToolChoice
  	}
 diff --git a/internal/upstream/headers.go b/internal/upstream/headers.go
 index 6e6c08c..6ca6c2f 100644
@@ -650,10 +676,10 @@ index 6e6c08c..6ca6c2f 100644
  	ConversationRequestID string // X-Conversation-Request-ID / X-Root-Request-ID：聚合主键，必发
  	TraceID               string // X-Trace-ID：入站透传值，空则回落 conversationRequestID
 diff --git a/internal/upstream/sse.go b/internal/upstream/sse.go
-index 729b0e1..51b7878 100644
+index 8a89652..ad0ebf4 100644
 --- a/internal/upstream/sse.go
 +++ b/internal/upstream/sse.go
-@@ -290,7 +290,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+@@ -287,7 +287,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
  		// completion_tokens（部分上游末帧缺 total），网关合成补齐——否则严格按
  		// schema 校验的客户端收不到 total_tokens。已有 total 或二者缺一不补
  		// （不臆造：单边有值无法合成可信的 total）。
@@ -662,7 +688,7 @@ index 729b0e1..51b7878 100644
  	}
  	return resp, nil
  }
-@@ -571,6 +571,9 @@ func normalizeFrame(obj map[string]any) map[string]any {
+@@ -568,6 +568,9 @@ func normalizeFrame(obj map[string]any) map[string]any {
  		out["choices"] = nchs
  	}
  	if u, ok := obj["usage"]; ok {
