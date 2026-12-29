@@ -148,7 +148,7 @@ func TestImagesBodyLimitIncludesMultipart(t *testing.T) {
 	}
 }
 
-func TestImagesModelBlockedRotatesAccount(t *testing.T) {
+func TestImagesModelAccessDeniedStopsDispatch(t *testing.T) {
 	calls := 0
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -168,11 +168,8 @@ func TestImagesModelBlockedRotatesAccount(t *testing.T) {
 	)
 	h := NewHandler(Config{Pool: p, Upstream: up})
 	rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`)
-	if rec.Code != 200 || calls != 2 {
-		t.Fatalf("11158 应轮转到有权限账号：code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
-	}
-	if requestLevelFailFastKind(upstream.ErrModelBlocked) {
-		t.Fatal("11158 不能作为请求级 fail-fast")
+	if rec.Code != 403 || calls != 1 || !strings.Contains(rec.Body.String(), "model_access_denied") {
+		t.Fatalf("11158 应停止派发：code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
 	}
 	bad, _ := p.Status("bad")
 	if len(bad.RateLimitedModels) != 1 {

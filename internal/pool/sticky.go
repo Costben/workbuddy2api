@@ -2,6 +2,7 @@ package pool
 
 import (
 	"sort"
+	"sync"
 	"time"
 
 	"workbuddy2api/internal/auth"
@@ -15,7 +16,7 @@ func (p *Pool) StickyEligibleUIDsForModelRealm(model, realm string) []string {
 	now := time.Now()
 	uids := make([]string, 0, len(p.byUID))
 	for uid, e := range p.byUID {
-		if (realm == "" || e.a.Realm() == realm) && e.healthyForModel(now, model) {
+		if e.a.RealmAllowed() && (realm == "" || e.a.NativeRealm() == realm) && e.healthyForModel(now, model) {
 			uids = append(uids, uid)
 		}
 	}
@@ -30,7 +31,10 @@ func (p *Pool) AcquireStickyForModelRealm(uid, model, realm string) (*auth.Auth,
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	now := time.Now()
-	if !ok || (realm != "" && e.a.Realm() != realm) || !e.healthyForModel(now, model) {
+	if !ok || !e.a.RealmAllowed() || (realm != "" && e.a.NativeRealm() != realm) || !e.healthyForModel(now, model) {
+		return nil, false
+	}
+	if p.singleAccount && (p.primaryLocked(e.a.NativeRealm()) != e || !e.healthy(now)) {
 		return nil, false
 	}
 	limit := p.inFlightLimit(e)
@@ -47,4 +51,18 @@ func (p *Pool) AcquireStickyForModelRealm(uid, model, realm string) (*auth.Auth,
 	p.pickSeq++
 	e.usedSeq = p.pickSeq
 	return e.a, true
+}
+
+// LeaseHeld wraps an in-flight reservation already acquired for a into a release.
+func (p *Pool) LeaseHeld(a *auth.Auth) func() {
+	if a == nil {
+		return nil
+	}
+	p.mu.RLock()
+	e := p.selectedLocked(a.UID, a)
+	p.mu.RUnlock()
+	if e == nil {
+		return nil
+	}
+	return sync.OnceFunc(func() { p.release(e) })
 }

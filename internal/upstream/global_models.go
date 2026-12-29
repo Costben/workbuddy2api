@@ -219,6 +219,9 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 			names, infos, efforts, defaults, perr := c.globalModelsOnce(a, path)
 			if perr != nil {
 				lastErr = perr
+				if authError(perr) {
+					break
+				}
 				continue
 			}
 			enterpriseCh <- probeResult{names, infos, efforts, defaults, nil}
@@ -231,7 +234,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 
 	if v3.err != nil && enterprise.err != nil {
 		// 两路全失败 → 负缓存语义（等价原家族端点全非 2xx）。
-		return nil, nil, nil, nil, v3.err
+		return nil, nil, nil, nil, catalogFailure(v3.err, enterprise.err)
 	}
 	if v3.err != nil {
 		// /v3 失败降级：不拖累企业端点结果（任务书实现要点：降级仅企业端点 + warn）。
@@ -340,7 +343,7 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
 		req.Header.Set("User-Agent", c.legacyCLIUA(a))
 	}
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.doModelRequest(a, req)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -350,8 +353,11 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
 		// 读失败 → 传输层错误：半截 body 不进解析（探测负缓存走 lastFail，不罚号）。
 		return nil, nil, nil, nil, fmt.Errorf("read body: %w", err)
 	}
+	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+		return nil, nil, nil, nil, ue
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, nil, nil, fmt.Errorf("global models status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		return nil, nil, nil, nil, fmt.Errorf("global models status %d", resp.StatusCode)
 	}
 	return parseGlobalModelNames(raw)
 }
@@ -417,6 +423,9 @@ func parseGlobalModelNames(raw []byte) (names []string, infos []ModelInfo, effor
 		mi := m.modelInfo()
 		mi.ID = id // name 兜底形态下 id 取自 name，对齐 names 输出
 		infos = append(infos, mi)
+		if mi.ReasoningDeclared && !mi.SupportsReasoning {
+			continue
+		}
 		// effort 桶：supportedEfforts 数组优先；缺数组但 reasoning.effort 单档非空 → 视作单档表。
 		if len(m.Reasoning.SupportedEfforts) > 0 {
 			if efforts == nil {

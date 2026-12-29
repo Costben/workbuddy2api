@@ -18,7 +18,9 @@ import (
 	"strings"
 	"time"
 
+	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/upstream"
 )
 
@@ -73,7 +75,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	st := &chatStat{start: start, model: bare, mode: imageMode(edit), toks: -1}
 	defer st.done()
 	tried := map[string]bool{}
+	var guard creditChecks
 	var lastErr error
+	single := h.cfg.Pool.SingleAccountEnabled()
 	for attempt := 0; attempt < imageAttempts; attempt++ {
 		if r.Context().Err() != nil {
 			lastErr = r.Context().Err()
@@ -85,34 +89,42 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 			break
 		}
 		tried[a.UID] = true
-		st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
-
 		var data []byte
-		if edit {
-			data, err = h.cfg.Upstream.ImageEditsContext(r.Context(), a, json.RawMessage(out))
-		} else {
-			data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
+		var origin dispatchIdentity
+		if !guard.submit(r.Context(), h, a, false, bare, func() {
+			origin = captureIdentity(a)
+			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
+
+			if edit {
+				data, err = h.cfg.Upstream.ImageEditsContext(r.Context(), a, json.RawMessage(out))
+			} else {
+				data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
+			}
+		}) {
+			if single || h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+				break
+			}
+			attempt-- // No submission was attempted.
+			continue
 		}
 		if err != nil {
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
-				if h.mediaRequestRejected(a.UID, bare, ue) {
-					status := ue.Status
-					if status < 400 {
-						status = http.StatusBadRequest
-					}
+				if status := h.rejectMediaRequest(w, a, bare, ue, origin); status != 0 {
 					st.status = status
-					writeOpenAIError(w, status, "upstream_error", ue.Msg)
 					return
 				}
 			}
 			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
+			if single || h.cfg.Pool.SingleAccountEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
+				break
+			}
 			continue
 		}
-		h.cfg.Pool.NoteSuccess(a.UID)
+		h.cfg.Pool.NoteSuccessFor(a, origin.current)
 		lastErr = nil
-		recordImageUsage(h, st, realm, a.UID, bare, data, req)
+		recordImageUsage(h, st, realm, a.UID, bare, data, req, origin.scope)
 		if asString(req["response_format"]) == "b64_json" {
 			data = b64JSONImages(r.Context(), data)
 		}
@@ -122,22 +134,18 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 		return
 	}
 
-	status, code := http.StatusBadGateway, "upstream_error"
-	var ue *upstream.Error
-	switch {
-	case len(tried) == 0:
-		status, code = http.StatusServiceUnavailable, "no_account"
-		if lastErr == nil {
-			lastErr = fmt.Errorf("没有可用的 %s 账号（图像只在 %s 域出图）", realm, realm)
-		}
-	case errors.As(lastErr, &ue) && ue.Status >= 400:
-		status = ue.Status
+	if guard.reportPreflightFailure(w, st) {
+		return
 	}
-	if st.status == 0 {
-		st.status = status
+	if guard.denied > 0 && lastErr == nil {
+		st.status = http.StatusServiceUnavailable
+		st.reserveDenied = true
+		reserveUnavailable(w)
+		return
 	}
-	log.Printf("images model=%s realm=%s: 全部尝试失败（%d 个账号）：%v", bare, realm, len(tried), lastErr)
-	writeOpenAIError(w, status, code, lastErr.Error())
+	if st.status != 499 {
+		st.status = h.writeMediaFailure(w, realm, bare, lastErr)
+	}
 }
 
 // firstAllowedGenerationImage 在白名单启用时，为缺省模型挑选首个允许且未隐藏的图片模型。
@@ -194,19 +202,63 @@ func imageMode(edit bool) string {
 }
 
 // 媒体路由不存在或参数错误时，换号没有意义。只有账号类型不支持时才按账号和模型冷却。
-func (h *Handler) mediaRequestRejected(uid, model string, ue *upstream.Error) bool {
-	if ue.Status == http.StatusBadRequest || ue.Status == http.StatusNotFound {
-		if upstream.CodeOf(ue.Msg) == "11158" {
-			h.cfg.Pool.BlockModelBackoff(uid, model, "11158 model not allowed for account type")
-			return false
+func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model string, ue *upstream.Error, origin dispatchIdentity) int {
+	// 某些端点会把明确的会话失效或账号限制装在 HTTP 200、400 或 404 中。
+	if upstream.StopAuthDispatch(ue.Kind) {
+		h.noteAuthFailure(a, ue.Kind, false, origin)
+		writeAuthFailure(w, ue)
+		return http.StatusServiceUnavailable
+	}
+	if ue.Code == "11158" || upstream.CodeOf(ue.Msg) == "11158" {
+		h.cfg.Pool.BlockModelBackoff(a.UID, model, "11158 model not allowed for account type", origin.scope)
+		writeOpenAIError(w, http.StatusForbidden, "model_access_denied", "The upstream service denied access to this model.")
+		return http.StatusForbidden
+	}
+	if ue.StopsReplay() && !requestLevelFailFastKind(ue.Kind) {
+		h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+		return h.writeMediaFailure(w, a.NativeRealm(), model, ue)
+	}
+	if ue.Status != http.StatusBadRequest && ue.Status != http.StatusNotFound && !requestLevelFailFastKind(ue.Kind) {
+		h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+		return 0
+	}
+	status := ue.Status
+	if status < 400 {
+		status = http.StatusBadRequest
+	}
+	writeOpenAIError(w, status, "upstream_error", ue.Msg)
+	return status
+}
+
+func (h *Handler) writeMediaFailure(w http.ResponseWriter, realm, model string, err error) int {
+	status, code, msg := http.StatusBadGateway, "upstream_error", "The media request failed upstream."
+	var ue *upstream.Error
+	switch {
+	case err == nil:
+		status, code = http.StatusServiceUnavailable, "no_account"
+		msg = "No account is available for this media request."
+	case errors.As(err, &ue):
+		setRetryAfter(w, ue.RetryAfter)
+		if explicitCreditRefusal(ue) {
+			status = http.StatusServiceUnavailable
+		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue {
+			status = http.StatusTooManyRequests
+		} else if ue.Status >= 400 {
+			status = ue.Status
 		}
-		return true
+		if ue.Status > 0 && ue.Msg != "" {
+			msg = ue.Msg
+		}
 	}
-	if requestLevelFailFastKind(ue.Kind) {
-		return true
+	var reason string
+	if status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests {
+		reason = h.availability(w, realm, model, ue)
+		if reason == "" && ue != nil && explicitCreditRefusal(ue) {
+			reason = "credit_exhausted"
+		}
 	}
-	h.applyErrorPolicy(uid, ue.Kind, ue.Msg, model, ue)
-	return false
+	writeOpenAIErrorReason(w, status, code, msg, "", reason)
+	return status
 }
 
 func requestLevelFailFastKind(kind upstream.ErrKind) bool {
@@ -220,7 +272,7 @@ func requestLevelFailFastKind(kind upstream.ErrKind) bool {
 }
 
 // recordImageUsage 把上游 usage 落到日志、metrics、ModelCosts 与分档实扣观测。
-func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare string, data []byte, req map[string]any) {
+func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare string, data []byte, req map[string]any, scope pool.ReplyScope) {
 	var env struct {
 		Quality string `json:"quality"`
 		Size    string `json:"size"`
@@ -245,7 +297,7 @@ func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare string, data []
 	}
 	if u.Credit > 0 {
 		st.credit, st.hasCredit = u.Credit, true
-		h.cfg.Pool.NoteMediaCost(uid, bare, u.Credit, int(u.TotalTokens))
+		h.cfg.Pool.NoteMediaCost(uid, bare, u.Credit, int(u.TotalTokens), scope)
 		if h.cfg.Upstream != nil {
 			size := env.Size
 			if size == "" {

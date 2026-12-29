@@ -224,7 +224,7 @@ func TestImagesEdits(t *testing.T) {
 	}
 }
 
-func TestImagesRetryRotatesAccount(t *testing.T) {
+func TestImagesRateLimitStopsDispatch(t *testing.T) {
 	calls := 0
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -244,8 +244,8 @@ func TestImagesRetryRotatesAccount(t *testing.T) {
 	)
 	h := NewHandler(Config{Pool: p, Upstream: up})
 	rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"一只猫"}`)
-	if rec.Code != 200 || calls != 2 {
-		t.Fatalf("应换号成功：code=%d calls=%d body=%s", rec.Code, calls, rec.Body.String())
+	if rec.Code != 429 || calls != 1 {
+		t.Fatalf("图片限流后不得重发：code=%d calls=%d body=%s", rec.Code, calls, rec.Body.String())
 	}
 	bad, _ := p.Status("bad")
 	if !bad.Cooling {

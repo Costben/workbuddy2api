@@ -93,7 +93,7 @@ func TestClassify(t *testing.T) {
 		// 达阈值才禁用。空体与 HTML 是 APISIX 401 的真实形态，一并锁住。
 		{401, `{"code":9999,"msg":"bad token"}`, ErrAuthRejected},
 		{401, ``, ErrAuthRejected},
-		{401, `<html><body>401 Unauthorized</body></html>`, ErrAuthRejected},
+		{401, `<html><body>401 Unauthorized</body></html>`, ErrAuthGateway},
 		{500, `boom`, ErrServer},
 		{503, `unavailable`, ErrServer},
 		{200, ``, ErrNone},
@@ -460,7 +460,7 @@ func TestRefreshSuccess(t *testing.T) {
 	}
 }
 
-func TestRefreshPreservesExpiryWhenOmitted(t *testing.T) {
+func TestRefreshRotatedTokenDoesNotInheritOldExpiry(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return jsonResp(200, `{"code":0,"data":{"accessToken":"newat"}}`), nil
 	})
@@ -468,8 +468,8 @@ func TestRefreshPreservesExpiryWhenOmitted(t *testing.T) {
 	if err := c.RefreshToken(a); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if a.ExpiresAt != 1753600000 {
-		t.Errorf("expiresAt should be preserved, got %d", a.ExpiresAt)
+	if a.ExpiresAt != 0 || a.NeedsRefresh(time.Minute) {
+		t.Errorf("rotated token should have unknown expiry without immediately refreshing again, got %d", a.ExpiresAt)
 	}
 	if a.RefreshToken != "rt" {
 		t.Errorf("refreshToken should be preserved, got %s", a.RefreshToken)
@@ -646,7 +646,7 @@ func TestChatStreamReadsMultipleChunksOverRealTransport(t *testing.T) {
 // remain 取 Cycle 期剩余、size 取 CycleSize（TotalDosage 作 size 下限）、used 派生。
 func TestResourceSummaryAggregation(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, "/v2/billing/meter/get-user-resource") {
+		if r.URL.Path != "/billing/meter/get-user-resource-summary" {
 			return nil, errors.New("wrong path: " + r.URL.Path)
 		}
 		return jsonResp(200, `{"code":0,"data":{"Response":{"Data":{"TotalDosage":3000,"Accounts":[
@@ -670,21 +670,15 @@ func TestResourceSummaryAggregation(t *testing.T) {
 	}
 }
 
-// TestResourceSummaryGlobalRealm 断言 global 账号走 global billing base + /billing/meter/*
-// （无 /v2 前缀），且 404 时 fallback /v2——realm 感知双路径，供 cmd/credit 复用。
+// 国际版使用自身 billing 基址，直接请求新版资源汇总。
 func TestResourceSummaryGlobalRealm(t *testing.T) {
 	var billingCalls []string
 	billSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		billingCalls = append(billingCalls, r.URL.Path)
-		if r.URL.Path == "/billing/meter/get-user-resource" {
-			w.WriteHeader(404)
-			_, _ = w.Write([]byte(`{"code":404,"msg":"nope"}`))
-			return
-		}
 		w.WriteHeader(200)
-		_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[
-			{"PackageName":"g","CycleCapacitySize":500,"CycleCapacityRemain":200,"CycleCapacityUsed":300}
-		]}}}}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"Packages":[
+			{"PackageCode":"g","CycleTotalCapacity":"500","CycleRemainCapacity":"200","CycleUsedCapacity":"300"}
+		]}}`))
 	}))
 	defer billSrv.Close()
 
@@ -704,15 +698,12 @@ func TestResourceSummaryGlobalRealm(t *testing.T) {
 	if remain != 200 || used != 300 || size != 500 || packs != 1 {
 		t.Errorf("global summary=%d/%d/%d/%d want 200/300/500/1", remain, used, size, packs)
 	}
-	if len(billingCalls) != 2 ||
-		billingCalls[0] != "/billing/meter/get-user-resource" ||
-		billingCalls[1] != "/v2/billing/meter/get-user-resource" {
-		t.Errorf("global billing fallback calls=%v", billingCalls)
+	if len(billingCalls) != 1 || billingCalls[0] != "/billing/meter/get-user-resource-summary" {
+		t.Errorf("global billing calls=%v", billingCalls)
 	}
 }
 
-// TestResourceSummaryCNUnchanged 零回归：CN 账号仍是 /v2/billing/meter/get-user-resource 单路径。
-func TestResourceSummaryCNUnchanged(t *testing.T) {
+func TestResourceSummaryCNSinglePath(t *testing.T) {
 	var calls []string
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		calls = append(calls, r.URL.Path)
@@ -722,22 +713,22 @@ func TestResourceSummaryCNUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cn summary: %v", err)
 	}
-	if len(calls) != 1 || calls[0] != "/v2/billing/meter/get-user-resource" {
-		t.Errorf("cn billing calls=%v want single /v2 path", calls)
+	if len(calls) != 1 || calls[0] != "/billing/meter/get-user-resource-summary" {
+		t.Errorf("cn billing calls=%v want single summary", calls)
 	}
 }
 
 func TestUserResourceAggregation(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, "/v2/billing/meter/get-user-resource") {
+		if r.URL.Path != "/billing/meter/get-user-resource-summary" {
 			return nil, errors.New("wrong path: " + r.URL.Path)
 		}
 		if r.Method != http.MethodPost {
 			return nil, errors.New("want POST")
 		}
 		body, _ := io.ReadAll(r.Body)
-		if !bytes.Contains(body, []byte(`"ProductCode":"p_tcaca"`)) {
-			return nil, errors.New("missing ProductCode: " + string(body))
+		if string(body) != "{}" {
+			return nil, errors.New("unexpected summary body: " + string(body))
 		}
 		return jsonResp(200, `{"code":0,"data":{"Response":{"Data":{"TotalCount":2,"TotalDosage":3000,"Accounts":[
 			{"PackageName":"签到包","CapacitySize":2000,"CapacityRemain":1200,"CapacityUsed":800,"CycleCapacitySize":2000,"CycleCapacityRemain":1200,"CycleCapacityUsed":800},
@@ -768,6 +759,9 @@ func TestUserResourceNegativeClamped(t *testing.T) {
 
 func TestDailyCheckinAlready(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			return jsonResp(200, openCheckinFixture), nil
+		}
 		if !strings.HasSuffix(r.URL.Path, "/v2/billing/meter/daily-checkin") {
 			return nil, errors.New("wrong path")
 		}
@@ -791,6 +785,10 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 		gotPath = r.URL.Path
 		got = r.Header.Clone()
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/billing/meter/checkin-activity-status" {
+			_, _ = w.Write([]byte(openCheckinFixture))
+			return
+		}
 		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"credit":25}}`))
 	}))
 	defer srv.Close()
@@ -810,8 +808,8 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 	if err := c.DailyCheckin(a); err != nil {
 		t.Fatalf("global DailyCheckin: %v", err)
 	}
-	if calls != 1 || gotPath != "/v2/billing/meter/daily-checkin" {
-		t.Fatalf("calls=%d path=%q want 1 /v2/billing/meter/daily-checkin", calls, gotPath)
+	if calls != 2 || gotPath != "/v2/billing/meter/daily-checkin" {
+		t.Fatalf("calls=%d path=%q want activity status then /v2/billing/meter/daily-checkin", calls, gotPath)
 	}
 	wantUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
 		"WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
@@ -851,6 +849,10 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 func TestGlobalCheckinWithoutDeviceTokenUsesStableIdentity(t *testing.T) {
 	var got http.Header
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/billing/meter/checkin-activity-status" {
+			_, _ = w.Write([]byte(openCheckinFixture))
+			return
+		}
 		got = r.Header.Clone()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"credit":25}}`))
@@ -889,6 +891,9 @@ func TestGlobalCheckinWithoutDeviceTokenUsesStableIdentity(t *testing.T) {
 // TestIsAlreadyCheckin "今天已签到"判定为幂等成功（中文/英文 markers 均命中）。
 func TestIsAlreadyCheckin(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			return jsonResp(200, openCheckinFixture), nil
+		}
 		return jsonResp(200, `{"code":10001,"msg":"今天已签到"}`), nil
 	})
 	if !IsAlreadyCheckin(c.DailyCheckin(&auth.Auth{AccessToken: "at"})) {
@@ -896,6 +901,9 @@ func TestIsAlreadyCheckin(t *testing.T) {
 	}
 
 	c2 := testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			return jsonResp(200, openCheckinFixture), nil
+		}
 		return jsonResp(200, `{"code":10001,"msg":"Already checked in today"}`), nil
 	})
 	if !IsAlreadyCheckin(c2.DailyCheckin(&auth.Auth{AccessToken: "at"})) {
@@ -914,6 +922,9 @@ func TestIsAlreadyCheckinRejectsNonUpstream(t *testing.T) {
 	}
 	// 非"已签到"语义的上游业务错误（如余额不足）也不得判为 already。
 	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			return jsonResp(200, openCheckinFixture), nil
+		}
 		return jsonResp(200, `{"code":10002,"msg":"积分不足，请充值"}`), nil
 	})
 	if IsAlreadyCheckin(c.DailyCheckin(&auth.Auth{AccessToken: "at"})) {
@@ -1151,7 +1162,7 @@ func TestChatHeadersRacesRefreshToken(t *testing.T) {
 // 99999999999 秒 ≈ 3170 年）不得把 ExpiresAt 推到荒谬未来（NeedsRefresh 永假
 // → token 永不刷新反而真过期失效）。依据 pr134-watchlist-analysis.md #4 可选加固：
 // 上限 10 年（实测 R-D 响应恒 expiresIn=5184000=60d，10 年是纯防御量级）。
-// 超限按脏值处理：保留旧 ExpiresAt（与缺省分支同语义）。
+// 超限按缺省处理：换发后有效期未知，不沿用旧令牌的到期时间。
 func TestRefreshTokenExpiresInSanityCap(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return jsonResp(200, `{"code":0,"data":{"accessToken":"newat","refreshToken":"newrt","expiresIn":99999999999}}`), nil
@@ -1161,8 +1172,8 @@ func TestRefreshTokenExpiresInSanityCap(t *testing.T) {
 	if err := c.RefreshToken(a); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if a.ExpiresAt != oldExpiry {
-		t.Errorf("脏 expiresIn 应保留旧 ExpiresAt=%d, got %d（被推到荒谬未来）", oldExpiry, a.ExpiresAt)
+	if a.ExpiresAt != 0 {
+		t.Errorf("脏 expiresIn 不能给新令牌编造有效期, got %d", a.ExpiresAt)
 	}
 	// token 本身仍应写回（脏 expiresIn 只否决过期时间，不否决凭证）。
 	if a.AccessToken != "newat" || a.RefreshToken != "newrt" {
@@ -1187,28 +1198,23 @@ func TestRefreshTokenExpiresInWithinCapApplied(t *testing.T) {
 	}
 }
 
-// issue #296 后续：/console 优先只能用于 global。
-//
-// CN 的 /console 不提供 deepseek-v4.1-flash 等模型，账号一旦在 /v2 撞过 11128，
-// 提前换到 /console 会让它之后 10 分钟的每个请求都吃 11102，一个号被拦一次就能
-// 把整池打成 503。
-func TestChatPathsConsoleFirstOnlyForGlobal(t *testing.T) {
-	c := &Client{}
-	cn := &auth.Auth{UID: "cn1", Domain: "www.codebuddy.cn"}
-	global := &auth.Auth{UID: "g1", Domain: "www.workbuddy.ai"}
-
-	c.markChannelBlocked(cn.UID)
-	if got := c.chatPaths(cn); len(got) != 2 || got[0] != chatCompletionsPath {
-		t.Fatalf("CN 账号撞过渠道校验后仍应 /v2 优先，got %v", got)
-	}
-
-	c.markChannelBlocked(global.UID)
-	if got := c.chatPaths(global); len(got) != 2 || got[0] != chatConsolePath {
-		t.Fatalf("global 账号撞过渠道校验后应 /console 优先（issue #296），got %v", got)
-	}
-
-	fresh := &auth.Auth{UID: "new1", Domain: "www.workbuddy.ai"}
-	if got := c.chatPaths(fresh); got[0] != chatCompletionsPath {
-		t.Fatalf("未撞过渠道校验的账号应 /v2 优先，got %v", got)
+func TestChannelRefusalDoesNotRedirectLaterChats(t *testing.T) {
+	for _, domain := range []string{"www.codebuddy.cn", "www.workbuddy.ai"} {
+		calls := 0
+		c := testClient(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.URL.Path != chatCompletionsPath {
+				t.Fatal("changed endpoint after channel rejection")
+			}
+			return jsonResp(400, channelBody), nil
+		})
+		c.GlobalEnabled = true
+		acct := &auth.Auth{UID: "id", Domain: domain, AccessToken: "fixture"}
+		for i := 1; i <= 2; i++ {
+			_, status, raw, err := c.ChatStream(acct, []byte(`{"model":"m","messages":[]}`), "", ChatMeta{})
+			if err == nil || status != 400 || string(raw) != channelBody || calls != i {
+				t.Fatalf("domain=%s calls=%d status=%d error=%v", domain, calls, status, err)
+			}
+		}
 	}
 }

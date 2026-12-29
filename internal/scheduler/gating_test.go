@@ -26,13 +26,15 @@ func TestGlobalAccountCheckinRefreshesCreditsWithoutTravel(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/billing/meter/checkin-activity-status":
+			w.Write([]byte(openCheckinActivity))
 		case "/v2/billing/meter/daily-checkin":
 			checkinCalls.Add(1)
 			if r.Method != http.MethodPost {
 				t.Errorf("global checkin method=%s want POST", r.Method)
 			}
 			_, _ = io.WriteString(w, `{"code":0,"msg":"OK","data":{}}`)
-		case "/billing/meter/get-user-resource":
+		case "/billing/meter/get-user-resource-summary":
 			resourceCalls.Add(1)
 			_, _ = io.WriteString(w, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":100,"CycleCapacityUsed":0}]}}}}`)
 		default:
@@ -44,7 +46,7 @@ func TestGlobalAccountCheckinRefreshesCreditsWithoutTravel(t *testing.T) {
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, ChatBaseGlobal: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up})
 
 	out, err := s.CheckinAll()
@@ -57,8 +59,8 @@ func TestGlobalAccountCheckinRefreshesCreditsWithoutTravel(t *testing.T) {
 	if out[0].Credits == nil || *out[0].Credits != 100 {
 		t.Errorf("credits=%v want 100 after checkin balance refresh", out[0].Credits)
 	}
-	if checkinCalls.Load() != 1 || resourceCalls.Load() != 1 || calls.Load() != 2 {
-		t.Errorf("calls checkin=%d resource=%d total=%d want 1/1/2", checkinCalls.Load(), resourceCalls.Load(), calls.Load())
+	if checkinCalls.Load() != 1 || resourceCalls.Load() != 1 || calls.Load() != 3 {
+		t.Errorf("calls checkin=%d resource=%d total=%d want 1/1/3", checkinCalls.Load(), resourceCalls.Load(), calls.Load())
 	}
 
 	// 签到放开不等于旅行放开：global 仍在 RunTravelNow 中被跳过。
@@ -80,10 +82,12 @@ func TestGlobalAccountAlreadyCheckinOutcome(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/billing/meter/checkin-activity-status":
+			w.Write([]byte(openCheckinActivity))
 		case "/v2/billing/meter/daily-checkin":
 			checkinCalls.Add(1)
 			_, _ = io.WriteString(w, `{"code":10001,"msg":"Already checked in today"}`)
-		case "/billing/meter/get-user-resource":
+		case "/billing/meter/get-user-resource-summary":
 			resourceCalls.Add(1)
 			_, _ = io.WriteString(w, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":100,"CycleCapacityUsed":0}]}}}}`)
 		default:
@@ -95,7 +99,7 @@ func TestGlobalAccountAlreadyCheckinOutcome(t *testing.T) {
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, ChatBaseGlobal: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up})
 
 	out, err := s.CheckinAll()
@@ -114,8 +118,8 @@ func TestGlobalAccountAlreadyCheckinOutcome(t *testing.T) {
 	if out[0].Credits == nil || *out[0].Credits != 100 {
 		t.Errorf("credits=%v want 100", out[0].Credits)
 	}
-	if checkinCalls.Load() != 1 || resourceCalls.Load() != 1 || calls.Load() != 2 {
-		t.Errorf("calls checkin=%d resource=%d total=%d want 1/1/2", checkinCalls.Load(), resourceCalls.Load(), calls.Load())
+	if checkinCalls.Load() != 1 || resourceCalls.Load() != 1 || calls.Load() != 3 {
+		t.Errorf("calls checkin=%d resource=%d total=%d want 1/1/3", checkinCalls.Load(), resourceCalls.Load(), calls.Load())
 	}
 }
 
@@ -143,7 +147,7 @@ func TestGlobalAndCNMixedPoolServed(t *testing.T) {
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
 	up := &upstream.Client{HTTP: both.Client(), ChatBaseCN: both.URL, BillingBaseCN: both.URL,
-		BillingBaseGlobal: both.URL, GlobalEnabled: true}
+		ChatBaseGlobal: both.URL, BillingBaseGlobal: both.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up, ActivityReportCount: 1})
 
 	s.RunActivityNow()
@@ -151,14 +155,13 @@ func TestGlobalAndCNMixedPoolServed(t *testing.T) {
 	if n := stub.calls.Load(); n != 2 {
 		t.Errorf("activity report calls=%d want 2（CN + global 各 1）", n)
 	}
-	// activity 阶段会顺带领猫（travelAdoptForce），把 buddy/info 计数打进快照；
-	// 旅行检验只数 RunTravelNow 这段的增量（global 被 travel 跳过，只有 CN 走）。
-	infoBefore := growth.infoCalls.Load()
+	if growth.infoCalls.Load() != 0 {
+		t.Error("活跃任务不能顺带查询或领养 Buddy")
+	}
 
 	s.RunTravelNow()
-	infoDelta := growth.infoCalls.Load() - infoBefore
-	if infoDelta != 1 {
-		t.Errorf("CN travel buddy-info delta=%d want 1（仅 CN 账号旅行）", infoDelta)
+	if n := growth.infoCalls.Load(); n != 1 {
+		t.Errorf("travel buddy-info=%d want 1（仅 CN 账号旅行）", n)
 	}
 }
 
@@ -176,6 +179,10 @@ func TestRunActivityNowReportsGlobalAccounts(t *testing.T) {
 		w.Write([]byte(`{"code":0,"msg":"OK"}`))
 	})
 	globalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/activity/growth/streak" {
+			w.Write([]byte(`{"code":0,"data":{"streak":{"days":1}}}`))
+			return
+		}
 		globalCalls.Add(1)
 		reportOK.ServeHTTP(w, r)
 	}))
@@ -191,7 +198,7 @@ func TestRunActivityNowReportsGlobalAccounts(t *testing.T) {
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
 	up := &upstream.Client{HTTP: globalSrv.Client(), ChatBaseCN: cnSrv.URL, BillingBaseCN: cnSrv.URL,
-		BillingBaseGlobal: globalSrv.URL, GlobalEnabled: true}
+		ChatBaseGlobal: globalSrv.URL, BillingBaseGlobal: globalSrv.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up, ActivityReportCount: 1})
 
 	s.RunActivityNow()
@@ -206,7 +213,6 @@ func TestRunActivityNowReportsGlobalAccounts(t *testing.T) {
 
 // TestRunActivityGlobalDoesNotAdoptBuddy issue #264：global 任务中心没有
 // first_buddy / chat_5，活跃上报后不应再尝试 buddy/info → buddy/first。
-// 旧实现 travelAdoptForce 没有 IsGlobal 门控，9 个 global 号每天各失败一次。
 func TestRunActivityGlobalDoesNotAdoptBuddy(t *testing.T) {
 	fastActivity(t)
 
@@ -228,7 +234,7 @@ func TestRunActivityGlobalDoesNotAdoptBuddy(t *testing.T) {
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL,
-		BillingBaseGlobal: srv.URL, GlobalEnabled: true}
+		ChatBaseGlobal: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up, ActivityReportCount: 1})
 
 	s.RunActivityNow()
@@ -264,7 +270,7 @@ func TestRunActivityNowGlobalReportFailWarnsButOthersProceed(t *testing.T) {
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
 	p.Add(&auth.Auth{UID: "cn1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, ChatBaseGlobal: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up, ActivityReportCount: 1})
 
 	s.RunActivityNow() // 不应 panic，g1 的 report 失败只记 WARN
@@ -286,7 +292,7 @@ func TestRunKeepaliveStillRefreshesGlobal(t *testing.T) {
 		Domain: "www.workbuddy.ai"}
 	p.Add(a)
 
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), GlobalEnabled: true, ChatBaseGlobal: srv.URL, BillingBaseGlobal: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 	s.RunKeepaliveNow()
 	if f.refreshCalls.Load() != 1 {

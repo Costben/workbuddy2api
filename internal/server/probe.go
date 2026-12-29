@@ -1,4 +1,4 @@
-// probe.go 台账缺失任务的有界探测：负缓存、游标、全局限速、故障暂停，绝不罚号。
+// probe.go 台账缺失任务的有界探测：负缓存、游标、全局限速、故障暂停。
 package server
 
 import (
@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	errProbeSkipped  = errors.New("probe skipped")
-	errProbeNotFound = errors.New("task not found")
-	errProbeNotMine  = errors.New("not this account's task")
+	errProbeSkipped     = errors.New("probe skipped")
+	errProbeNotFound    = errors.New("task not found")
+	errProbeNotMine     = errors.New("not this account's task")
+	errProbeUnavailable = errors.New("no eligible account for this task")
 )
 
 type probeConfig struct {
@@ -35,33 +36,43 @@ type probeMiss struct {
 	cursor          int
 }
 
+// A temporary stop is different from a negative lookup. Only retain the
+// response class, never a prior task's upstream message or account ID.
+type probePause struct {
+	wait    time.Duration
+	limited bool
+}
+
+func (*probePause) Error() string { return "task lookup temporarily paused" }
+
 type taskProber struct {
 	cfg probeConfig
 
-	mu          sync.Mutex
-	miss        map[string]*probeMiss
-	winStart    time.Time
-	winCount    int
-	pausedUntil time.Time
+	mu            sync.Mutex
+	miss          map[string]*probeMiss
+	winStart      time.Time
+	winCount      int
+	pausedUntil   time.Time
+	pausedByLimit bool
 }
 
 func newTaskProber(cfg probeConfig) taskProber {
 	return taskProber{cfg: cfg, miss: map[string]*probeMiss{}}
 }
 
-func (p *taskProber) begin(id string, now time.Time) (cursor int, ok bool) {
+func (p *taskProber) begin(id string, now time.Time) (cursor int, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if now.Before(p.pausedUntil) {
-		return 0, false
+		return 0, &probePause{wait: p.pausedUntil.Sub(now), limited: p.pausedByLimit}
 	}
 	if m := p.miss[id]; m != nil {
 		if now.Before(m.retryAt) {
-			return 0, false
+			return 0, errProbeSkipped
 		}
-		return m.cursor, true
+		return m.cursor, nil
 	}
-	return 0, true
+	return 0, nil
 }
 
 func (p *taskProber) reserve(n int, now time.Time) int {
@@ -114,33 +125,43 @@ func (p *taskProber) found(id string) {
 	p.mu.Unlock()
 }
 
-func (p *taskProber) pause(now time.Time) {
+func (p *taskProber) pause(now time.Time, wait time.Duration, limited bool) {
 	p.mu.Lock()
-	p.pausedUntil = now.Add(p.cfg.pause)
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	if until := now.Add(max(wait, p.cfg.pause)); until.After(p.pausedUntil) {
+		p.pausedUntil = until
+		p.pausedByLimit = limited
+	}
 }
 
 func (h *Handler) probeCandidates() []string {
-	var uids []string
-	for _, st := range h.cfg.Pool.List() {
-		if !st.Disabled {
-			uids = append(uids, st.UID)
+	p := h.cfg.Pool
+	if !p.SingleAccountEnabled() {
+		return p.AvailableUIDs()
+	}
+	// 未知 task_id 不足以建立新绑定，更不能据此跨版本或遍历其他账号。
+	for _, uid := range p.AvailableUIDsForRealm(p.SingleRealm("")) {
+		if a := p.AuthByUID(uid); a != nil && p.CanDispatch(a, "") {
+			return []string{uid}
 		}
 	}
-	return uids
+	return nil
 }
 
 func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, try func(a *auth.Auth) error) (*auth.Auth, error) {
 	now := time.Now()
-	cursor, ok := p.begin(id, now)
-	if !ok {
-		return nil, errProbeSkipped
+	cursor, err := p.begin(id, now)
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	uids := h.probeCandidates()
 	if len(uids) == 0 {
+		if h.cfg.Pool.SingleAccountEnabled() {
+			return nil, errProbeUnavailable
+		}
 		return nil, errProbeNotFound
 	}
 	n := p.reserve(min(p.cfg.max, len(uids)), now)
@@ -154,7 +175,7 @@ func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, t
 		}
 		tried++
 		a := h.cfg.Pool.AuthByUID(uids[(cursor+i)%len(uids)])
-		if a == nil {
+		if a == nil || !h.cfg.Pool.CanDispatch(a, "") {
 			continue
 		}
 		err := try(a)
@@ -168,19 +189,34 @@ func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, t
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		p.pause(time.Now())
+		var ue *upstream.Error
+		pause := p.cfg.pause
+		if errors.As(err, &ue) && !upstream.IsAuthFailure(ue.Kind) {
+			pause = max(pause, ue.RetryAfter)
+		}
+		p.pause(time.Now(), pause, isTaskRateLimit(ue))
 		p.missed(id, tried, time.Now())
-		log.Printf("%s task=%q: 探测被上游拒绝，暂停探测 %s：%v", p.cfg.label, id, p.cfg.pause, err)
+		log.Printf("%s task=%q: 探测被上游拒绝，暂停探测 %s：%v", p.cfg.label, id, pause, err)
 		return nil, err
 	}
 	p.missed(id, tried, time.Now())
 	return nil, errProbeNotFound
 }
 
+func isTaskRateLimit(ue *upstream.Error) bool {
+	return ue != nil && (ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue)
+}
+
 func probeNotMine(err error) bool {
 	var ue *upstream.Error
-	return errors.As(err, &ue) && (ue.Status == http.StatusNotFound ||
-		ue.Status == http.StatusForbidden || ue.Status == http.StatusBadRequest)
+	if !errors.As(err, &ue) || upstream.IsAuthFailure(ue.Kind) {
+		return false
+	}
+	switch ue.Kind {
+	case upstream.ErrWafBlock, upstream.ErrSoftRate, upstream.ErrUpstreamQueue, upstream.ErrHardCredit:
+		return false
+	}
+	return ue.Status == http.StatusNotFound || ue.Status == http.StatusForbidden || ue.Status == http.StatusBadRequest
 }
 
 func probeAdoptLog(label, id string, a *auth.Auth) {

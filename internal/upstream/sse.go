@@ -38,7 +38,7 @@ var errTruncatedStream = errors.New("upstream stream ended before completion")
 func IsTruncatedStreamError(err error) bool { return errors.Is(err, errTruncatedStream) }
 
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
-// 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
+// 与流式共用 nextSSEFrame，在明确的业务错误上立即终止，不能合成空回复。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
 func Aggregate(r io.Reader) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -153,71 +153,68 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		}
 	}
 	for {
-		line, err := br.ReadString('\n')
-		if err != nil && err != io.EOF {
-			return nil, err
-		}
-		line = strings.TrimRight(line, "\r\n")
-		if strings.HasPrefix(line, "data: ") {
-			payload := strings.TrimPrefix(line, "data: ")
-			if payload == "[DONE]" {
-				// 上游显式结束：停止读取，DONE 之后的任何数据一律忽略。
-				sawDone = true
-				break
-			} else {
-				var chunk map[string]any
-				if json.Unmarshal([]byte(payload), &chunk) == nil {
-					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
-					validEvents++
-					if v, ok := chunk["id"].(string); ok && id == "" {
-						id = v
-					}
-					if v, ok := chunk["model"].(string); ok && model == "" {
-						model = v
-					}
-					if v, ok := chunk["created"].(float64); ok && created == 0 {
-						created = v
-					}
-					if u, ok := chunk["usage"].(map[string]any); ok {
-						usage = u
-					}
-					if ch, ok := chunk["choices"].([]any); ok {
-						for _, ci := range ch {
-							c, _ := ci.(map[string]any)
-							if c == nil {
-								continue
-							}
-							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
-								finishReason = fr
-							}
-							if delta, ok := c["delta"].(map[string]any); ok {
-								if r2, ok := delta["role"].(string); ok && r2 != "" {
-									role = r2
-								}
-								if txt, ok := delta["content"].(string); ok {
-									appendContent(txt)
-								}
-								if rc, ok := delta["reasoning_content"].(string); ok {
-									reasoning.WriteString(rc)
-								}
-								if tcs, ok := delta["tool_calls"].([]any); ok {
-									mergeToolCallsChunk(tcs)
-								}
-							}
-							// 有的上游把完整消息放在 message 里（非 delta）：
-							// 整条并入（role/content/reasoning_content/tool_calls），
-							// 与 delta 分支同构。delta 已取过正文（gotAnyContent）则跳过
-							// （避免与 delta 路径重复拼接——PR #134 的 latch 语义）。
-							if msg, ok := c["message"].(map[string]any); ok && !gotAnyContent {
-								mergeMessageFields(msg)
-							}
-						}
-					}
-				}
-			}
-		}
+		frame, err := nextSSEFrame(br)
 		if err == io.EOF {
 			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if frame.failure != nil {
+			return nil, frame.failure
+		}
+		if frame.data == "[DONE]" {
+			sawDone = true
+			break
+		}
+		chunk := frame.obj
+		if chunk == nil {
+			continue
+		}
+		validEvents++
+		if v, ok := chunk["id"].(string); ok && id == "" {
+			id = v
+		}
+		if v, ok := chunk["model"].(string); ok && model == "" {
+			model = v
+		}
+		if v, ok := chunk["created"].(float64); ok && created == 0 {
+			created = v
+		}
+		if u, ok := chunk["usage"].(map[string]any); ok {
+			usage = u
+		}
+		if ch, ok := chunk["choices"].([]any); ok {
+			for _, ci := range ch {
+				c, _ := ci.(map[string]any)
+				if c == nil {
+					continue
+				}
+				if fr, ok := c["finish_reason"].(string); ok && fr != "" {
+					finishReason = fr
+				}
+				if delta, ok := c["delta"].(map[string]any); ok {
+					if r2, ok := delta["role"].(string); ok && r2 != "" {
+						role = r2
+					}
+					if txt, ok := delta["content"].(string); ok {
+						appendContent(txt)
+					}
+					if rc, ok := delta["reasoning_content"].(string); ok {
+						reasoning.WriteString(rc)
+					}
+					if tcs, ok := delta["tool_calls"].([]any); ok {
+						mergeToolCallsChunk(tcs)
+					}
+				}
+				// 有的上游把完整消息放在 message 里（非 delta）：
+				// 整条并入（role/content/reasoning_content/tool_calls），
+				// 与 delta 分支同构。delta 已取过正文（gotAnyContent）则跳过
+				// （避免与 delta 路径重复拼接——PR #134 的 latch 语义）。
+				if msg, ok := c["message"].(map[string]any); ok && !gotAnyContent {
+					mergeMessageFields(msg)
+				}
+			}
 		}
 	}
 	if validEvents == 0 {
@@ -585,17 +582,13 @@ func normalizeFrame(obj map[string]any) map[string]any {
 // 调用方必须先设置过 status 200；本函数自设 SSE headers。
 // 流式策略：逐帧透传（规范化已剥空 content 噪声），恢复与上游一致的平滑流式。
 //
-// StreamHint 变体（gateway_hint 任务）：上游 error 帧透传时附加
-// error.gateway_hint 字段——message 原文不动，hint 并列补充；hintFn 返回空串
-// 或 nil 时与 Stream 行为逐字节一致。
+// StreamHint 可为错误帧附上 gateway_hint，认证类错误只发送固定摘要。
 func Stream(w http.ResponseWriter, r io.Reader) error {
 	return StreamHint(w, r, nil)
 }
 
-// StreamHint 同 Stream，但上游 error 帧透出前把 hintFn(payload) 的返回值写入
-// error.gateway_hint。hintFn 为 nil 或返回空串 → 原样透传（零改写）。
-// 空流兜底 error 帧（"empty upstream stream"）不带 hint（网关本地故障形态
-// 未覆盖，不编造）。
+// StreamHint 遇到上游错误时向客户端发一帧错误和一个 [DONE]，
+// 并返回 *Error 供调用方登记失败。hintFn 只接收经脱敏的错误帧。
 func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) error {
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -608,11 +601,10 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 	// 供逐 chunk 透传时生成/收敛 id、type 与 name（issue #547）。
 	toolCallState := map[streamToolKey]*streamToolState{}
 
-	// reasoningBackfill 的整轮状态（issue #135）：是否出现过正文 / 工具调用，
-	// 以及思考通道累积的原文。收尾时若两者都没有而思考有内容，补发一帧正文。
-	// 只在开关打开时维护（关掉时零开销、与旧行为逐字节一致）。
-	sawContent := false
-	sawToolCalls := false
+	// 同一轮只读一次设置，保留推理回填和收尾帧的顺序。
+	// 一旦有正文或工具调用，不再需要额外保存思考全文（issue #135）。
+	bufferFinish := ReasoningFallbackEnabled()
+	collectReasoning := bufferFinish
 	var reasoningBuf strings.Builder
 
 	// 收尾帧缓冲（issue #135 的帧序修正）：一旦出现 finish_reason，后续帧先存着，
@@ -621,23 +613,23 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 	// 为什么必须重排：直接转发的话，补发的 content 排在 finish_reason **之后** ——
 	// 很多 OpenAI 兼容客户端看到 finish_reason 就停止累积/渲染，那一帧等于没发，
 	// 「只看正文的客户端不再空回复」这个修复对它们完全无效。
-	var tailBuf []string
-	tailing := false
+	var tailBuf strings.Builder
 	// 收尾判据（**独立于 ReasoningFallback 开关**，关掉时也要生效）：
 	// 上游是否显式发过 data: [DONE]、是否出现过带 finish_reason 的帧。
 	// 两者皆无而流已结束 = 中途断掉，不是「模型说完了」。
 	sawDone := false
 	sawFinish := false
 	flushTail := func() error {
-		for _, p := range tailBuf {
-			if _, err := io.WriteString(w, "data: "+p+"\n\n"); err != nil {
-				return err
-			}
+		if tailBuf.Len() == 0 {
+			return nil
 		}
-		if len(tailBuf) > 0 && fl != nil {
+		if _, err := io.WriteString(w, tailBuf.String()); err != nil {
+			return err
+		}
+		if fl != nil {
 			fl.Flush()
 		}
-		tailBuf = nil
+		tailBuf.Reset()
 		return nil
 	}
 
@@ -646,15 +638,8 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 	// 一律补 chatcmpl-wb2api 哨兵，造成同流 id 分裂）。全流无真实 id → 才出现哨兵。
 	firstID := ""
 
-	// writeRaw 原样写出一帧（绕过 normalizeFrame）并 flush。上游 error 帧（error-passthrough）
-	// 与空流错误帧需保留 error 字段，不能被白名单剥掉，故经此写出。
-	// gateway_hint：上游 error 帧透出前按 hintFn 附加 error.gateway_hint 字段
-	// （error 对象上加一个键，message/code/requestId 等原文不动；hintFn 为
-	// nil / 空串 / 非 JSON 帧 → 原样写出，零改写）。
+	// 错误帧和 [DONE] 不走普通帧白名单。错误时不再补发推理或成功收尾帧。
 	writeRaw := func(payload string) error {
-		if hint := frameGatewayHint(hintFn, payload); hint != "" {
-			payload = attachHintToErrorFrame(payload, hint)
-		}
 		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
 			return werr
 		}
@@ -664,29 +649,14 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 		return nil
 	}
 
-	// writeFrame 把 payload 按规范白名单重建后以 data: 帧写出并 flush。
-	// 仅 JSON 解析成功时计数记为一次有效转发（JSON 解析失败照常降级原样写出，但不计数）。
-	writeFrame := func(payload string) (int, error) {
-		var obj map[string]any
+	// 只有 JSON 对象才计入有效帧，保留非 JSON 文本兼容。
+	writeFrame := func(frame chatEvent) (int, error) {
+		payload := frame.data
 		valid := 0
-		if json.Unmarshal([]byte(payload), &obj) == nil {
-			// 上游错误帧透传（error-passthrough）：带 error 键的帧**原样写出**，不走
-			// normalizeFrame 白名单——白名单会剥掉 error 字段，客户端就看不到上游
-			// code/msg/requestId。error.message 即上游原文（如 6004 限流、审核拦截），
-			// 计入有效帧（避免误判空流补写 "empty upstream stream"）。
-			if _, hasErr := obj["error"]; hasErr {
-				// 已进入收尾段：先把缓冲的收尾帧发出去，再发错误帧，避免顺序反转。
-				if werr := flushTail(); werr != nil {
-					return 0, werr
-				}
-				if werr := writeRaw(payload); werr != nil {
-					return 0, werr
-				}
-				return 1, nil
-			}
+		if obj := frame.obj; obj != nil {
 			// reasoningBackfill：记录整轮是否出现正文/工具调用，并累积思考原文。
 			// 放在错误帧早退之后 —— 上游错误帧不属于正常内容，不该参与判定。
-			if ReasoningFallbackEnabled() {
+			if collectReasoning {
 				if chs, ok := obj["choices"].([]any); ok {
 					for _, ci := range chs {
 						c, _ := ci.(map[string]any)
@@ -697,15 +667,16 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 						if d == nil {
 							continue
 						}
-						if v, ok := d["content"].(string); ok && v != "" {
-							sawContent = true
+						content, _ := d["content"].(string)
+						tools, _ := d["tool_calls"].([]any)
+						reasoning, _ := d["reasoning_content"].(string)
+						if content != "" || len(tools) != 0 || len(reasoning) > maxSSEEvent-reasoningBuf.Len() {
+							// 思考原文一直由 delta 转发，过长只取消可选的正文副本。
+							collectReasoning = false
+							reasoningBuf.Reset()
+							break
 						}
-						if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
-							sawToolCalls = true
-						}
-						if v, ok := d["reasoning_content"].(string); ok && v != "" {
-							reasoningBuf.WriteString(v)
-						}
+						reasoningBuf.WriteString(reasoning)
 					}
 				}
 			}
@@ -727,15 +698,25 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 			}
 			valid = 1
 			// 收尾观测：出现过 finish_reason 即算上游正常收了尾（与开关无关）。
-			if frameHasFinish(obj) {
+			finish := frameHasFinish(obj)
+			if finish {
 				sawFinish = true
 			}
 			// 帧序修正：出现 finish_reason 后（含本条）先缓冲，等补发正文后再发。
 			// 开关关闭时整段不执行 —— 与改造前逐字节一致。
-			if ReasoningFallbackEnabled() && (tailing || frameHasFinish(obj)) {
-				tailing = true
-				tailBuf = append(tailBuf, payload)
-				return valid, nil
+			if bufferFinish && (tailBuf.Len() != 0 || finish) {
+				if len(payload)+len("data: \n\n") <= maxSSEEvent-tailBuf.Len() {
+					tailBuf.WriteString("data: ")
+					tailBuf.WriteString(payload)
+					tailBuf.WriteString("\n\n")
+					return valid, nil
+				}
+				// 上游已给 finish 却迟迟不停。释放有界缓存，之后按原顺序发送。
+				bufferFinish, collectReasoning = false, false
+				reasoningBuf.Reset()
+				if err := flushTail(); err != nil {
+					return 0, err
+				}
 			}
 		}
 		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
@@ -749,51 +730,68 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	validFrames := 0
-readLoop:
 	for {
-		line, err := br.ReadString('\n')
-		trimmed := strings.TrimRight(line, "\r\n")
-		switch {
-		case strings.HasPrefix(trimmed, "data: [DONE]"):
-			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
-			// [DONE] 统一在循环结束后写出，保证恰好一个。
-			sawDone = true
-			break readLoop
-		case strings.HasPrefix(trimmed, "data: "):
-			n, werr := writeFrame(strings.TrimPrefix(trimmed, "data: "))
-			validFrames += n
-			if werr != nil {
+		frame, err := nextSSEFrame(br)
+		if err == io.EOF {
+			break
+		}
+		if err == errSSETooLarge || IsTruncatedStreamError(err) {
+			if werr := writeRaw(`{"error":{"message":"invalid upstream SSE event","type":"upstream_error","code":"upstream_parse"}}`); werr != nil {
 				return werr
 			}
-		case trimmed != "":
-			// 注释/其他行：原样透传
-			if _, werr := io.WriteString(w, line); werr != nil {
+			if werr := writeRaw("[DONE]"); werr != nil {
+				return werr
+			}
+			return errTruncatedStream
+		}
+		if err != nil {
+			return err
+		}
+		if frame.data == "[DONE]" {
+			sawDone = true
+			break
+		}
+		if frame.comment {
+			// 保留心跳，不回传上游注释中可能出现的凭据。
+			if _, werr := io.WriteString(w, ": ping\n\n"); werr != nil {
 				return werr
 			}
 			if fl != nil {
 				fl.Flush()
 			}
+			continue
 		}
-		// 空行（帧分隔）吞掉：本函数自产 "\n\n"
-		if err != nil {
-			if err == io.EOF {
-				break
+		if frame.failure != nil {
+			payload := frame.data
+			if hint := frameGatewayHint(hintFn, payload); hint != "" {
+				payload = attachHintToErrorFrame(payload, hint)
 			}
-			return err
+			if werr := writeRaw(payload); werr != nil {
+				return errors.Join(frame.failure, werr)
+			}
+			if werr := writeRaw("[DONE]"); werr != nil {
+				return errors.Join(frame.failure, werr)
+			}
+			return frame.failure
 		}
+		n, werr := writeFrame(frame)
+		if werr != nil {
+			return werr
+		}
+		validFrames += n
 	}
 	// 空流（0 有效帧）：先写一帧 error（绕过 normalizeFrame 原样保留 error 字段），
 	// 再补 [DONE] 保证客户端能正常收尾，并返回非 nil error 供调用方记录。
-	// 网关本地空流兜底帧走 hintFn=nil 的直写路径：该形态未覆盖（不编造 hint），
-	// 且 writeRaw 的 hintFn 闭包在空流路径下可能携带上一帧的上下文造成误配。
 	if validFrames == 0 {
-		_ = writeRaw(`{"error":{"message":"upstream stream ended before completion (empty upstream stream)","type":"upstream_error","code":"upstream_parse"}}`)
+		if err := writeRaw(`{"error":{"message":"upstream stream ended before completion (empty upstream stream)","type":"upstream_error","code":"upstream_parse"}}`); err != nil {
+			return err
+		}
 	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
 	// reasoningBackfill：整轮无正文、无工具调用，但思考通道有内容 —— 补发一帧
 	// 正文，让只看 content 的客户端拿到输出，而不是判成「模型没有输出」。
 	// 放在 [DONE] 之前，客户端仍按正常流收尾；开关关闭时这段不执行。
-	if ReasoningFallbackEnabled() && !sawContent && !sawToolCalls && reasoningBuf.Len() > 0 {
+	if collectReasoning && reasoningBuf.Len() > 0 {
 		rid := firstID
 		if rid == "" {
 			rid = "chatcmpl-wb2api"
@@ -836,18 +834,12 @@ readLoop:
 	// 空流（validFrames == 0）走上方的 errEmptyStream 分支，不重复判定。
 	truncated := validFrames > 0 && !sawDone && !sawFinish
 	if truncated {
-		// 本地判定帧不走 writeRaw：它的 hintFn 是给**上游** error 帧配建议用的，
-		// 这里不是上游错误，不编造 hint。
-		if _, werr := io.WriteString(w,
-			"data: {\"error\":{\"message\":\"upstream stream ended before completion\",\"type\":\"upstream_error\",\"code\":\"upstream_truncated\"}}\n\n"); werr != nil {
-			return werr
+		if err := writeRaw(`{"error":{"message":"upstream stream ended before completion","type":"upstream_error","code":"upstream_truncated"}}`); err != nil {
+			return err
 		}
 	}
-	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
+	if err := writeRaw("[DONE]"); err != nil {
 		return err
-	}
-	if fl != nil {
-		fl.Flush()
 	}
 	if validFrames == 0 {
 		return errEmptyStream
