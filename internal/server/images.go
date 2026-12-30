@@ -77,7 +77,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	tried := map[string]bool{}
 	var guard creditChecks
 	var lastErr error
-	single := h.cfg.Pool.SingleAccountEnabled()
+	single := h.cfg.Pool.FixedAccountsEnabled()
 	for attempt := 0; attempt < imageAttempts; attempt++ {
 		if r.Context().Err() != nil {
 			lastErr = r.Context().Err()
@@ -87,6 +87,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 		a := h.cfg.Pool.PickExcludingForRealm(tried, bare, realm)
 		if a == nil {
 			break
+		}
+		if h.modelBusy(w, st, realm, bare, nil) {
+			return
 		}
 		tried[a.UID] = true
 		var data []byte
@@ -101,7 +104,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 				data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
 			}
 		}) {
-			if single || h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+			if single || h.cfg.Pool.FixedAccountsEnabled() || !guard.more(r.Context()) {
 				break
 			}
 			attempt-- // No submission was attempted.
@@ -111,13 +114,16 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
+				if h.modelBusy(w, st, realm, bare, ue) {
+					return
+				}
 				if status := h.rejectMediaRequest(w, a, bare, ue, origin); status != 0 {
 					st.status = status
 					return
 				}
 			}
 			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
-			if single || h.cfg.Pool.SingleAccountEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
+			if single || h.cfg.Pool.FixedAccountsEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
 				break
 			}
 			continue
@@ -140,7 +146,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	if guard.denied > 0 && lastErr == nil {
 		st.status = http.StatusServiceUnavailable
 		st.reserveDenied = true
-		reserveUnavailable(w)
+		guard.reserveUnavailable(w)
 		return
 	}
 	if st.status != 499 {
@@ -203,9 +209,12 @@ func imageMode(edit bool) string {
 
 // 媒体路由不存在或参数错误时，换号没有意义。只有账号类型不支持时才按账号和模型冷却。
 func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model string, ue *upstream.Error, origin dispatchIdentity) int {
+	if ue.RequestRejected() {
+		return writeRequestRejection(w, ue)
+	}
 	// 某些端点会把明确的会话失效或账号限制装在 HTTP 200、400 或 404 中。
 	if upstream.StopAuthDispatch(ue.Kind) {
-		h.noteAuthFailure(a, ue.Kind, false, origin)
+		h.noteAuthFailure(a, ue, false, origin)
 		writeAuthFailure(w, ue)
 		return http.StatusServiceUnavailable
 	}
@@ -241,7 +250,7 @@ func (h *Handler) writeMediaFailure(w http.ResponseWriter, realm, model string, 
 		setRetryAfter(w, ue.RetryAfter)
 		if explicitCreditRefusal(ue) {
 			status = http.StatusServiceUnavailable
-		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue {
+		} else if ue.Kind.Throttled() {
 			status = http.StatusTooManyRequests
 		} else if ue.Status >= 400 {
 			status = ue.Status

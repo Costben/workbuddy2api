@@ -601,6 +601,9 @@ func (s *Scheduler) noteAuthFailure(a *auth.Auth, err error, refresh bool, curre
 	if !errors.As(err, &ue) || !upstream.IsAuthFailure(ue.Kind) || upstream.SharedRefreshFailure(err) {
 		return
 	}
+	if !refresh && ue.AccessExpired() && s.cfg.Pool.NoteAccessExpiry(a, current, ue.RetryAfter) {
+		return
+	}
 	reason := upstream.AuthFailureReason(ue.Kind)
 	if ue.Kind == upstream.ErrAccountRestricted {
 		// 账号策略覆盖同一归属的凭据轮换或设置更新，但不能跨企业、跨版本回写。
@@ -712,6 +715,12 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			skipChanged(oc)
 			continue
 		}
+		if s.cfg.Pool.PendingAccessRefresh(a, a.RefreshSnapshot()) {
+			oc.Status, oc.Detail = CheckinSkipped, "access token expired, waiting for renewal"
+			skipN++
+			out = append(out, oc)
+			continue
+		}
 		// 状态查询、签到和余额读取绑定同一会话。重试不能跨越凭据轮换。
 		current := a.AccessUnchanged()
 		scope := pool.ScopeOf(a)
@@ -815,11 +824,12 @@ func joinDetail(existing, add string) string {
 // taskAccessReady 用于不执行续期的步骤。未知时间沿用旧账号语义，
 // 已明确过期或自动停用的凭据不能再发往活动接口。
 func (s *Scheduler) taskAccessReady(a *auth.Auth) bool {
-	if a == nil || a.SkipTasks || a.AccessTokenValue() == "" || !s.cfg.Pool.TaskCurrent(a) {
+	if a == nil || a.SkipTasks || !s.cfg.Pool.TaskCurrent(a) {
 		return false
 	}
-	exp := a.RefreshTiming().ExpiresAt
-	return exp <= 0 || exp > time.Now().Unix()
+	before := a.RefreshSnapshot()
+	return before.AccessToken != "" && (before.ExpiresAt <= 0 || before.ExpiresAt > time.Now().Unix()) &&
+		!s.cfg.Pool.PendingAccessRefresh(a, before)
 }
 
 // 一次活动跨多个 HTTP 调用。任一步被拒绝、取消、重登、停用或到期后，
@@ -832,6 +842,9 @@ func (s *Scheduler) activityGuard(ctx context.Context, a *auth.Auth) func(error)
 			var ue *upstream.Error
 			if !errors.As(err, &ue) || ue.Status >= 500 || taskRefused(err) {
 				stopped = true
+			}
+			if ue.AccessExpired() {
+				s.cfg.Pool.NoteAccessExpiry(a, unchanged, ue.RetryAfter)
 			}
 			if ue != nil && (ue.Status == 429 || ue.Kind == upstream.ErrSoftRate || ue.RetryAfter > 0) {
 				s.activityWait[scope] = time.Now().Add(max(5*time.Minute, ue.RetryAfter))

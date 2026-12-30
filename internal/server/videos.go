@@ -421,7 +421,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	tried := map[string]bool{}
 	var guard creditChecks
 	var lastErr error
-	single := h.cfg.Pool.SingleAccountEnabled()
+	single := h.cfg.Pool.FixedAccountsEnabled()
 	for attempt := 0; attempt < videoAttempts; attempt++ {
 		if r.Context().Err() != nil {
 			lastErr = r.Context().Err()
@@ -432,6 +432,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		if a == nil {
 			break
 		}
+		if h.modelBusy(w, st, realm, bare, nil) {
+			return
+		}
 		tried[a.UID] = true
 		var data []byte
 		var origin dispatchIdentity
@@ -441,7 +444,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 
 			data, err = h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
 		}) {
-			if single || h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+			if single || h.cfg.Pool.FixedAccountsEnabled() || !guard.more(r.Context()) {
 				break
 			}
 			attempt-- // No submission was attempted.
@@ -451,13 +454,16 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
+				if h.modelBusy(w, st, realm, bare, ue) {
+					return
+				}
 				if status := h.rejectMediaRequest(w, a, bare, ue, origin); status != 0 {
 					st.status = status
 					return
 				}
 			}
 			log.Printf("videos %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
-			if single || h.cfg.Pool.SingleAccountEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
+			if single || h.cfg.Pool.FixedAccountsEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
 				break
 			}
 			continue
@@ -522,7 +528,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	if guard.denied > 0 && lastErr == nil {
 		st.status = http.StatusServiceUnavailable
 		st.reserveDenied = true
-		reserveUnavailable(w)
+		guard.reserveUnavailable(w)
 		return
 	}
 	if st.status != 499 {
@@ -677,7 +683,7 @@ func (h *Handler) awaitVideo(ctx context.Context, a *auth.Auth, taskID string, w
 	for {
 		state, _, _, err := h.videoLedger.pollSharedContext(ctx, taskID, func() (upstream.VideoTaskState, string, string, error) {
 			h.videoLedger.markQuery(taskID)
-			return h.queryVideoTask(ctx, taskID, a)
+			return h.queryVideoTask(ctx, taskID, a, false)
 		})
 		if err != nil {
 			return last, err
@@ -830,6 +836,8 @@ func writeVideoNotFound(w http.ResponseWriter, taskID, hint string) {
 
 func writeVideoTaskRefusal(w http.ResponseWriter, st *chatStat, ue *upstream.Error) bool {
 	switch {
+	case ue.RequestRejected():
+		st.status = writeRequestRejection(w, ue)
 	case upstream.StopAuthDispatch(ue.Kind):
 		st.status = http.StatusServiceUnavailable
 		writeAuthFailure(w, ue)
@@ -843,17 +851,29 @@ func writeVideoTaskRefusal(w http.ResponseWriter, st *chatStat, ue *upstream.Err
 }
 
 // 只由合并后的实际查询写入一次状态。多个同步等待者不重复累计失败。
-func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Auth) (upstream.VideoTaskState, string, string, error) {
+func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Auth, independent bool) (upstream.VideoTaskState, string, string, error) {
 	p := h.cfg.Pool
 	if st, ok := p.Status(a.UID); !ok || st.Disabled || st.ManualDisabled || !p.CanDispatch(a, "") {
 		return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
 	}
-	if p.SingleAccountEnabled() {
+	if p.FixedAccountsEnabled() {
 		release := p.Lease(a)
 		if release == nil {
 			return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
 		}
 		defer release()
+	}
+	// 仅已知归属的独立查询可触发提前续期。同步等待和未知任务探测不能用
+	// 失效的凭据继续查询，也不能借查询发起额外的换发请求。
+	if ctx.Err() != nil {
+		return upstream.VideoTaskState{}, a.UID, a.Nickname, ctx.Err()
+	}
+	if independent {
+		if failure := h.prepareSession(a, "", false); failure != nil {
+			return upstream.VideoTaskState{}, a.UID, a.Nickname, failure
+		}
+	} else if p.PendingAccessRefresh(a, a.RefreshSnapshot()) {
+		return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
 	}
 	origin := captureIdentity(a)
 	data, err := h.cfg.Upstream.VideoTaskContext(ctx, a, taskID)
@@ -861,7 +881,7 @@ func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Aut
 		var ue *upstream.Error
 		if errors.As(err, &ue) {
 			if upstream.IsAuthFailure(ue.Kind) {
-				h.noteAuthFailure(a, ue.Kind, false, origin)
+				h.noteAuthFailure(a, ue, false, origin)
 			} else if isTaskRateLimit(ue) {
 				h.videoLedger.noteLimited(taskID, max(videoRateLimitBackoff, ue.RetryAfter))
 			}
@@ -948,7 +968,7 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 	scope := pool.ScopeOf(acct)
 	state, uid, nick, err := h.videoLedger.pollSharedContext(r.Context(), taskID, func() (upstream.VideoTaskState, string, string, error) {
 		h.videoLedger.markQuery(taskID)
-		return h.queryVideoTask(r.Context(), taskID, acct)
+		return h.queryVideoTask(r.Context(), taskID, acct, true)
 	})
 	if err == nil {
 		st.uid, st.nick, st.line, st.model, st.task = uid, nick, acct.ProxyName, owner.Model, taskID
@@ -968,6 +988,12 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 		return
 	}
 
+	var renewal *refreshFailure
+	if errors.As(err, &renewal) {
+		st.uid, st.nick, st.task = uid, nick, taskID
+		st.status = renewal.write(w, false)
+		return
+	}
 	var ue *upstream.Error
 	if errors.Is(err, errProbeUnavailable) {
 		st.status = http.StatusServiceUnavailable

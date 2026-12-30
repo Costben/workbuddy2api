@@ -47,6 +47,9 @@ func authSummary(kind ErrKind) string {
 }
 
 var (
+	requestBlocked      = regexp.MustCompile(`(?i)^(?:request (?:blocked|rejected)|(?:本次)?请求(?:已)?被(?:拦截|拒绝)|(?:本次)?請求(?:已)?被(?:攔截|拒絕))(?:$|[.!?,。！？，:：;；])`)
+	legacyChannelCode   = regexp.MustCompile(`("(?:code|errCode|error_code)"\s*:\s*)11-128(\s*[,}])`)
+	busyModelMessage    = regexp.MustCompile(`(?i)^(?:model busy|this model is currently saturated|模型繁忙)(?:$|[.。!！,，:：;；])`)
 	numericBusinessCode = regexp.MustCompile(`^[0-9]{1,8}(-[0-9]{1,4})?$`)
 	secretMarker        = regexp.MustCompile(`(?i)authorization|(?:access|refresh|device|id)[_. -]?token|(?:api|private|secret)[_. -]?key|password|passphrase|client[_-]?secret|\bcookie\b|\bbearer\s+|["']?(?:token|secret)["']?\s*[:=]|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.|(?:https?|socks5h?)://[^\s/@]+@`)
 	tokenRevoked        = regexp.MustCompile(`(?i)\brevoked\b|撤销|吊销|撤銷|吊銷`)
@@ -59,11 +62,27 @@ var (
 // RedactedBody reconstructs a minimal public error from trusted fields, even
 // when an upstream error contains an authorization header or another secret.
 func (e *Error) RedactedBody() string {
+	if e.RequestRejected() {
+		fields := map[string]string{"type": "api_error", "code": e.rejection, "message": e.rejectionMessage()}
+		if e.Code == "11128" || e.Code == "11-128" {
+			fields["upstream_code"] = e.Code
+		}
+		raw, _ := json.Marshal(map[string]any{"error": fields})
+		return string(raw)
+	}
 	code := e.Kind.String()
 	if numericBusinessCode.MatchString(e.Code) {
 		code = e.Code
+	} else if e.Kind == ErrSoftRate {
+		code = "rate_limit_exceeded"
 	}
 	fields := map[string]any{"message": "Upstream error details redacted.", "code": code}
+	if e.Kind == ErrModelBusy {
+		fields["message"] = "Model busy."
+		fields["reason"] = e.Kind.String()
+	} else if e.Kind == ErrSoftRate && e.Code == "14003" {
+		fields["message"] = "Too many requests."
+	}
 	if e.RetryAfter > 0 && e.RetryAfter <= MaxRetryAfter {
 		fields["retry_after"] = int64((e.RetryAfter-1)/time.Second) + 1
 	}
@@ -93,12 +112,22 @@ func SafeErrorBody(body string) string {
 // Extract only the business envelope. Request IDs, echoed prompts, choices
 // and successful data can contain strings resembling error codes.
 type errorSignals struct {
-	failed  bool
-	code    string
-	text    string
-	named   ErrKind
-	revoked bool
-	page    ErrKind
+	policyCode     string
+	channelCode    string
+	contentCode    string
+	requestCode    string
+	accessConflict bool
+	accessWait     time.Duration
+	failed         bool
+	code           string
+	text           string
+	named          ErrKind
+	revoked        bool
+	page           ErrKind
+	rate14003      bool
+	modelBusy      bool
+	otherCode      bool
+	rateWait       time.Duration
 }
 
 func readErrorSignals(body string) errorSignals {
@@ -140,16 +169,32 @@ func responseSignals(status int, body string) errorSignals {
 		}
 		return s
 	}
-	if json.Unmarshal([]byte(trimmed), &root) != nil {
-		return s
+	legacy := json.Unmarshal([]byte(trimmed), &root) != nil
+	if legacy {
+		// #201 曾有未加引号的 11-128。兼容这一种写法，仍须能解析
+		// 完整信封，绝不在无法解析的正文或回显数据里猜拒绝原因。
+		if !strings.Contains(trimmed, "11-128") || json.Unmarshal([]byte(quoteLegacyCode(trimmed)), &root) != nil {
+			return s
+		}
 	}
-	s.readNode(root)
-	s.failed = s.failed || string(root["success"]) == "false"
+	s.readNode(root, true)
+	explicitError := string(root["success"]) == "false"
+	s.failed = s.failed || explicitError
 	if raw := root["error"]; len(raw) != 0 && string(raw) != "null" && string(raw) != `""` && string(raw) != "false" && string(raw) != "0" {
 		var node map[string]json.RawMessage
 		if json.Unmarshal(raw, &node) == nil {
+			explicitError = explicitError || len(node) > 0
 			s.failed = s.failed || len(node) > 0
-			s.readNode(node)
+			// A transport status may wrap a more specific error. Do not
+			// discard conflicting business codes or alias fields.
+			if (s.code == "400" || s.code == "429") && root["errCode"] == nil && root["error_code"] == nil {
+				s.otherCode = false
+			}
+			s.readNode(node, true)
+			if s.rate14003 {
+				s.otherCode = s.otherCode || conflictsWithRate(node)
+				s.rateWait = providerRateWait(node)
+			}
 			s.readNested(node["data"])
 		} else if raw[0] != '[' {
 			s.failed = true
@@ -164,22 +209,101 @@ func responseSignals(status int, body string) errorSignals {
 		s.readNested(root["data"])
 		s.readNested(root["extError"])
 	}
+	// HTTP 拒绝、明确的 error 事件或非零业务码的独立错误信封都不能重发。
+	// 仅码不能推断渠道或审核，不在正常输出或成功数据里搜索业务码。
+	if s.policyCode != "" && s.requestCode == "" &&
+		(status == http.StatusBadRequest || status == http.StatusForbidden || explicitError ||
+			status >= 200 && status < 300 && string(root["success"]) != "true" &&
+				root["choices"] == nil && root["data"] == nil && root["usage"] == nil) {
+		s.requestCode = s.policyCode
+	}
+	if legacy && s.policyCode == "" {
+		return errorSignals{}
+	}
+	if s.rate14003 {
+		// An error node may be nested while its retry policy is attached to
+		// the response itself. Never look inside data or another request.
+		s.otherCode = s.otherCode || conflictsWithRate(root)
+		s.rateWait = max(s.rateWait, providerRateWait(root))
+	}
 	return s
 }
 
 func (s *errorSignals) readNested(raw json.RawMessage) {
 	var node map[string]json.RawMessage
 	if len(raw) != 0 && json.Unmarshal(raw, &node) == nil {
-		s.readNode(node)
+		s.readNode(node, false)
 	}
 }
 
-func (s *errorSignals) readNode(node map[string]json.RawMessage) {
+const channelMessage = "本次请求未通过上游渠道校验，请使用官方支持的客户端。"
+
+func (e *Error) rejectionMessage() string {
+	switch e.rejection {
+	case "channel_check_rejected":
+		return channelMessage
+	case "content_blocked":
+		return "本次请求未通过上游内容审核。"
+	}
+	return "上游已拒绝本次请求，未提供具体原因。"
+}
+
+func quoteLegacyCode(body string) string {
+	return legacyChannelCode.ReplaceAllString(body, `$1"11-128"$2`)
+}
+
+func channelMessageMatches(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	return strings.Contains(lower, "渠道校验") || strings.Contains(lower, "渠道校驗") ||
+		strings.Contains(lower, "channel verification") || strings.Contains(lower, "official client") ||
+		strings.TrimSuffix(lower, ".") == "illegal api invocation from an unapproved channel"
+}
+
+func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool) {
+	if policy := node["retry_policy"]; len(policy) > 0 {
+		s.readAccessPolicy(policy)
+	}
 	// Never infer revocation from the field name, a string, or a success payload.
 	s.revoked = s.revoked || string(node["externalRevocation"]) == "true"
+	var busyCode bool
+	var policyCode string
 	for _, key := range []string{"code", "errCode", "error_code"} {
 		if raw := node[key]; len(raw) != 0 {
-			s.readCode(raw)
+			code := s.readCode(raw)
+			if !envelope {
+				continue
+			}
+			switch code {
+			case "14003":
+				busyCode = true
+				s.rate14003 = true
+			case "11128", "11-128":
+				policyCode = code
+				s.policyCode = code
+			case "channel_check_rejected":
+				s.channelCode = code
+			case "content_blocked":
+				s.contentCode = code
+			case "request_rejected":
+				s.requestCode = code
+			}
+		}
+	}
+	// 同码也用于内容审核。只检查带码的同一错误节点，不取 requestId、
+	// data、输入消息或工具参数中的文案。翻译字段与单一字符串同等处理。
+	readMessage := func(key, msg string) {
+		if policyCode != "" {
+			switch {
+			case channelMessageMatches(msg):
+				s.channelCode = policyCode
+			case strings.Contains(strings.ToLower(msg), "blocked by security policy"):
+				s.contentCode = policyCode
+			case requestBlocked.MatchString(strings.TrimSpace(msg)):
+				s.requestCode = policyCode
+			}
+		}
+		if busyCode && key != "error_description" && busyModelMessage.MatchString(strings.TrimSpace(msg)) {
+			s.modelBusy = true
 		}
 	}
 	for _, key := range []string{"msg", "message", "error_description", "displayMsg", "displayTips"} {
@@ -190,6 +314,7 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage) {
 		var msg string
 		if json.Unmarshal(raw, &msg) == nil {
 			s.text += " " + strings.ToLower(msg)
+			readMessage(key, msg)
 		} else {
 			var translations map[string]string
 			if json.Unmarshal(raw, &translations) == nil {
@@ -197,6 +322,7 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage) {
 				for _, t := range translations {
 					text.WriteByte(' ')
 					text.WriteString(strings.ToLower(t))
+					readMessage(key, t)
 				}
 				s.text += text.String()
 			}
@@ -204,18 +330,47 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage) {
 	}
 }
 
-func (s *errorSignals) readCode(raw json.RawMessage) {
+// 正常输出、明确成功标记或不同的拒绝原因，均不能仅凭 14003 建立冷却。
+func conflictsWithRate(node map[string]json.RawMessage) bool {
+	switch string(node["choices"]) {
+	case "", "[]", "null":
+	default:
+		return true
+	}
+	switch string(node["reason"]) {
+	case "", "null", `""`, `"model_busy"`:
+		return string(node["success"]) == "true"
+	}
+	return true
+}
+
+func providerRateWait(node map[string]json.RawMessage) time.Duration {
+	var policy struct {
+		Wait json.RawMessage `json:"retry_after"`
+	}
+	_ = json.Unmarshal(node["retry_policy"], &policy)
+	return max(retrySeconds(node["retry_after"]), retrySeconds(policy.Wait))
+}
+
+func (s *errorSignals) readCode(raw json.RawMessage) string {
 	var code string
 	if json.Unmarshal(raw, &code) != nil {
 		if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
-			return
+			return ""
 		}
 		code = string(raw)
 	}
 	code = strings.ToLower(strings.TrimSpace(code))
 	switch code {
 	case "", "null", "0", "200", "ok", "success":
-		return
+		return ""
+	case "token_expired", "expired_token", "invalid_token", "401":
+		// These codes can describe an expired access token. Check the
+		// complete response before allowing a subsequent renewal.
+	default:
+		s.accessConflict = true
+	}
+	switch code {
 	case "account_restricted":
 		s.named = ErrAccountRestricted
 	case "token_revoked":
@@ -238,6 +393,8 @@ func (s *errorSignals) readCode(raw json.RawMessage) {
 		}
 	}
 	s.failed = true
+	s.otherCode = s.otherCode || code != "14003"
+	return code
 }
 
 func (s errorSignals) restricted() bool {
@@ -386,7 +543,10 @@ func bearerFailure(field string) ErrKind {
 // HTTPError classifies HTTP and embedded business failures before truncation.
 // Only nonzero business codes or explicit errors turn a 2xx into a failure.
 func HTTPError(status int, header http.Header, body string) *Error {
-	signals := responseSignals(status, body)
+	return responseSignals(status, body).httpError(status, header, body)
+}
+
+func (signals errorSignals) httpError(status int, header http.Header, body string) *Error {
 	if status < 400 && !signals.failed {
 		return nil
 	}
@@ -399,6 +559,13 @@ func HTTPError(status int, header http.Header, body string) *Error {
 		}
 	}
 	kind := classifyResponse(classificationStatus, body, signals, header)
+	// #617：纯 14003 也是明确的频控业务码。只有同节点有容量提示才
+	// 按模型繁忙处理，其余保留已有拒绝、认证和计费分类的优先级。
+	rate14003 := signals.rate14003 && !signals.otherCode &&
+		(status >= 200 && status < 300 || status == http.StatusBadRequest || status == http.StatusTooManyRequests)
+	if kind == ErrClient && rate14003 {
+		kind = ErrSoftRate
+	}
 	if kind == ErrNone {
 		kind = ErrClient
 	}
@@ -407,19 +574,66 @@ func HTTPError(status int, header http.Header, body string) *Error {
 		// Retry-After header is still handled by retryWait.
 		body = ""
 	}
-	e := &Error{Kind: kind, Status: status, Code: signals.code, RetryAfter: retryWait(header, body)}
+	e := &Error{Kind: kind, Status: status, Code: signals.code}
+	if classificationStatus == http.StatusBadRequest || classificationStatus == http.StatusForbidden {
+		var code string
+		switch {
+		case signals.channelCode != "" && kind == ErrAccountFault:
+			e.rejection, code = "channel_check_rejected", signals.channelCode
+		case signals.contentCode != "" && kind == ErrContentBlocked && (status < 400 || signals.contentCode == "content_blocked"):
+			// 已开流时不能回显审核信封。普通 HTTP 的旧版审核提示由 handler 保留。
+			e.rejection, code = "content_blocked", signals.contentCode
+		case signals.requestCode != "" && kind == ErrClient:
+			e.rejection, code = "request_rejected", signals.requestCode
+		}
+		if e.RequestRejected() {
+			if code == "11128" || code == "11-128" {
+				e.Code = code
+			}
+			e.retryDisabled = true
+			e.Msg = e.rejectionMessage()
+			return e
+		}
+	}
+	if kind == ErrModelBusy || kind == ErrSoftRate && rate14003 {
+		e.Code = "14003"
+		// Do not take a request-wide wait from echoed data or free-form text.
+		if delay, ok := ParseRetryAfter(header); ok {
+			e.RetryAfter = delay
+		} else {
+			e.RetryAfter = signals.rateWait
+		}
+	} else {
+		e.RetryAfter = retryWait(header, body)
+	}
 	e.retryDisabled = RetryDisabled([]byte(body))
 	e.gatewayPage = signals.page != ErrNone
+	if kind == ErrTokenExpired && !e.retryDisabled && !e.gatewayPage {
+		e.accessExpired = signals.accessExpiry(status, header, body)
+		if e.accessExpired {
+			e.RetryAfter = max(e.RetryAfter, signals.accessWait)
+		}
+	}
 	if StopAuthDispatch(kind) {
 		e.Msg = authSummary(kind)
 	} else if signals.page == ErrWafBlock {
 		e.Msg = "The upstream gateway blocked this request."
-	} else if SafeErrorBody(body) != body {
+	} else if kind == ErrModelBusy || SafeErrorBody(body) != body {
 		e.Msg = e.RedactedBody()
 	} else {
 		e.Msg = truncate(body, 200)
 	}
 	return e
+}
+
+func retrySeconds(raw json.RawMessage) time.Duration {
+	s := strings.Trim(string(raw), `"`)
+	if isAllDigits(s) {
+		if d, ok := parseRetryNumber(s, "Retry-After"); ok {
+			return d
+		}
+	}
+	return 0
 }
 
 func retryWait(h http.Header, body string) time.Duration {
@@ -435,17 +649,17 @@ func retryWait(h http.Header, body string) time.Duration {
 			Wait json.RawMessage `json:"retry_after"`
 		} `json:"data"`
 		Error struct {
-			Wait json.RawMessage `json:"retry_after"`
+			Wait   json.RawMessage `json:"retry_after"`
+			Policy struct {
+				Wait json.RawMessage `json:"retry_after"`
+			} `json:"retry_policy"`
 		} `json:"error"`
 	}
 	if strings.Contains(body, "retry_after") {
 		_ = json.Unmarshal([]byte(body), &envelope)
-		for _, raw := range []json.RawMessage{envelope.Wait, envelope.Policy.Wait, envelope.Data.Wait, envelope.Error.Wait} {
-			s := strings.Trim(string(raw), `"`)
-			if isAllDigits(s) {
-				if d, ok := parseRetryNumber(s, "Retry-After"); ok && d > 0 {
-					return d
-				}
+		for _, raw := range []json.RawMessage{envelope.Wait, envelope.Policy.Wait, envelope.Data.Wait, envelope.Error.Wait, envelope.Error.Policy.Wait} {
+			if d := retrySeconds(raw); d > 0 {
+				return d
 			}
 		}
 	}

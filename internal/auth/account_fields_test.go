@@ -231,3 +231,139 @@ func TestAccountConflictIsolatedOnLoad(t *testing.T) {
 		t.Fatal("missing diagnostic or exposed credential")
 	}
 }
+
+// #623 旧导出有时把整秒写成 JSON 浮点数或在数字字符串两端带空白。
+// 仅解析顶层时间，不能用这些宽松格式作为接受冲突凭证的证据。
+func TestAccountRefreshTimeCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		stamp string
+		want  int64
+	}{
+		{"1700000000", 1700000000},
+		{"1700000000.0", 1700000000},
+		{"1700000000123.000", 1700000000},
+		{`" 1700000000 "`, 1700000000},
+		{`"\t1700000000999\r\n"`, 1700000000},
+		{`"001700000000"`, 1700000000},
+		{"253402300799999.0", 253402300799},
+		{"253402300800000.0", 0},
+		{"0.0", 0},
+		{"-1700000000.0", 0},
+		{"1700000000.00000000000001", 0},
+		{"1700000000123.1", 0},
+		{"17e8", 0},
+		{"1.700000000e9", 0},
+		{`" 1700000000.0 "`, 0},
+		{`" +1700000000 "`, 0},
+		{`" 1_700_000_000 "`, 0},
+		{`" 17e8 "`, 0},
+		{`" 17 00000000 "`, 0},
+		{`" \"1700000000\" "`, 0},
+		{`"  "`, 0},
+		{`" 00000000001700000000 "`, 0},
+		{"true", 0},
+		{"null", 0},
+	} {
+		for _, prefix := range []string{
+			`{"uid":"u","accessToken":"fixture",`,
+			`{"account":{"uid":"u"},"auth":{"accessToken":"fixture"},`,
+		} {
+			raw := prefix + `"refresh_succeeded_at":` + tc.stamp + "}"
+			a, err := Parse([]byte(raw))
+			if err != nil || a.RefreshSucceededAt != tc.want {
+				t.Errorf("timestamp %q: wanted %d, parse error %v", tc.stamp, tc.want, err)
+			}
+		}
+	}
+}
+
+func TestAccountCompatibleStampDoesNotAuthorizeAliases(t *testing.T) {
+	for _, stamp := range []string{"1600000000.0", `" 1600000000 "`} {
+		if _, ok := aliasTime(json.RawMessage(stamp), false); ok {
+			t.Fatalf("timestamp %q unexpectedly accepted as identity evidence", stamp)
+		}
+		raw := `{"account":{"uid":"u"},"auth":{"accessToken":"current","refreshToken":"current-rt","expiresAt":1600003600},"access_token":"old","expires_at":1599000000,"refresh_succeeded_at":` + stamp + "}"
+		if a, err := Parse([]byte(raw)); a != nil || !errors.Is(err, errAccountConflict) {
+			t.Fatalf("accepted conflicting credential aliases for %q", stamp)
+		}
+		raw = `{"account":{"uid":"u"},"auth":{"accessToken":"current","refresh_succeeded_at":` + stamp + `},"refreshSucceededAt":` + stamp + "}"
+		if a, err := Parse([]byte(raw)); err != nil || a.RefreshSucceededAt != 0 {
+			t.Fatalf("used a non-canonical timestamp for %q", stamp)
+		}
+	}
+}
+
+func TestAccountExpiryCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		stamp string
+		want  int64
+	}{
+		{"1700000000", 1700000000}, {"1700000000123", 1700000000},
+		{"1700000000.0", 1700000000}, {"1700000000123.000", 1700000000},
+		{`"1700000000"`, 1700000000}, {`" 1700000000123 "`, 1700000000},
+		{"253402300799999.0", 253402300799},
+		{"null", 0}, {"0", 0}, {"0.0", 0}, {"-1", 0}, {"253402300800", 0},
+	} {
+		for _, raw := range []string{
+			`{"uid":"u","accessToken":"fixture","expiresAt":` + tc.stamp + `}`,
+			`{"account":{"uid":"u"},"auth":{"accessToken":"fixture","expiresAt":` + tc.stamp + `}}`,
+		} {
+			a, err := Parse([]byte(raw))
+			if err != nil || a.ExpiresAt != tc.want {
+				t.Errorf("expiry %q: wanted %d, parse error %v", tc.stamp, tc.want, err)
+			}
+		}
+	}
+}
+
+func TestAccountExpiryRejectsAmbiguousOrLossyValues(t *testing.T) {
+	if a, err := Parse([]byte(`{"uid":"u","accessToken":"at","expires_at":"1700000000"}`)); err != nil || a.ExpiresAt != 0 {
+		t.Fatal("noncanonical expiry became a new source")
+	}
+	if _, err := Parse([]byte(`{"uid":"u","accessToken":"at","expiresAt":1700000000.0,"expiresAt":"1700000000"}`)); !errors.Is(err, errAmbiguousAccount) {
+		t.Fatal("duplicate expiry accepted")
+	}
+	for _, stamp := range []string{
+		"1700000000.00000001", "1700000000123.1", "1.7e9", "253402300800000.0",
+		`"1_700_000_000"`, `"1700000000.0"`, `" +1700000000 "`, `"170000 0000"`,
+		`"private-fixture"`, `""`, "true", "[]", "{}",
+	} {
+		raw := `{"uid":"u","accessToken":"fixture","expiresAt":` + stamp + "}"
+		if a, err := Parse([]byte(raw)); a != nil || err == nil || strings.Contains(err.Error(), "private-fixture") {
+			t.Errorf("accepted invalid expiry or echoed data: %v", err)
+		}
+	}
+	for _, stamp := range []string{"1700000000.0", `" 1700000000 "`} {
+		raw := `{"account":{"uid":"u"},"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":` +
+			stamp + `},"access_token":"other","expires_at":1500000000,"refresh_succeeded_at":1600000000}`
+		if a, err := Parse([]byte(raw)); a != nil || !errors.Is(err, errAccountConflict) {
+			t.Fatalf("accepted conflicting credentials for expiry %q", stamp)
+		}
+	}
+}
+
+func TestAccountExpiryRemainsDueAndRotates(t *testing.T) {
+	for _, raw := range []string{
+		`{"uid":"u","accessToken":"first","refreshToken":"rt","realm":"cn","expiresAt":" 1600000000000 "}`,
+		`{"account":{"uid":"u"},"auth":{"accessToken":"first","refreshToken":"rt","realm":"cn","expiresAt":1600000000.0}}`,
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "workbuddy-expiry.json")
+		putReserveFile(t, path, raw)
+		a := loadReserveAccount(t, dir)
+		if !a.NeedsRefresh(0) || a.ExpiresAt != 1600000000 || string(mustRead(t, path)) != raw {
+			t.Fatal("expired account was extended or rewritten on load")
+		}
+		end := time.Now().Unix() + 3600
+		a.Lock()
+		err := a.CommitRefreshLocked("new-access", "new-refresh", "", end)
+		a.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := loadReserveAccount(t, dir)
+		if b.ExpiresAt != end || b.NeedsRefresh(0) || b.AccessToken != "new-access" || b.RefreshToken != "new-refresh" {
+			t.Fatal("renewed session was not reloaded")
+		}
+	}
+}

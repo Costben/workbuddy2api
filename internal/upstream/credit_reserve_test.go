@@ -154,6 +154,136 @@ func TestCreditReservePersonal(t *testing.T) {
 	}
 }
 
+func TestCreditReserveCurrentSummary(t *testing.T) {
+	// Synthetic personal bill. Row TotalCount is metadata, not page size.
+	const pkg = `{"PackageCode":"p","PackageId":"p1","CapacityUnit":"credits","TotalCount":8,
+		"CycleTotalCapacity":"3000","CycleUsedCapacity":"25.74","CycleRemainCapacity":"2974.26","CycleFrozenCapacity":"0"}`
+	const point = `{"PackageCode":"point","CapacityUnit":"points","CycleTotalCapacity":5000,"CycleUsedCapacity":0,"CycleRemainCapacity":5000}`
+	const data = `{"UID":"uid","TotalCredits":"2974.26","CreditGroups":[],"PageNumber":1,"PageSize":5,"TotalCount":2,"Packages":[` + pkg + "," + point + "]}"
+	change := func(part, replacement string) string {
+		if !strings.Contains(data, part) {
+			t.Fatalf("bad test input: %s", part)
+		}
+		return strings.Replace(data, part, replacement, 1)
+	}
+	group := func(items string) string { return change("[]", "["+items+"]") }
+	linked := func(first, second string) string {
+		bill := group(`{"PackageId":"p1","Credits":` + first + `},{"PackageCode":"other","Credits":` + second + `}`)
+		return strings.Replace(bill, point, reservePackage("other", "0"), 1)
+	}
+	for _, tc := range []struct {
+		name, data string
+		allow      bool
+	}{
+		{"empty groups", data, true},
+		{"aggregate capacity", change(`"2974.26"`, "3000"), true},
+		{"groups", group(`{"UserID":"uid","GroupId":1,"TotalCredits":"1000","RemainingCredits":1000},
+			{"GroupName":"fixture","TotalCredits":"2000","RemainingCredits":"1974.26"}`), true},
+		{"display group", group(`{"CreditType":"fixture","GroupID":0}`), true},
+		{"same package", group(`{"Credits":2974.26,"Packages":[` + pkg + `]}`), true},
+		{"same reference", group(`{"PackageCode":"p","PackageID":"p1"}`), true},
+		{"two references", linked("2974.26", "0"), true},
+		{"swapped references", linked("0", "2974.26"), false},
+		{"row count zero", change(`"TotalCount":8`, `"TotalCount":0`), true},
+		{"row count max", change(`"TotalCount":8`, `"TotalCount":9223372036854775807`), true},
+		{"wrong account", change(`"uid"`, `"other"`), false},
+		{"wrong layer", change(`"TotalCredits":"2974.26"`, `"CycleFrozenCapacity":0`), false},
+		{"wrong package layer", change(`"TotalCount":8`, `"CreditGroups":[]`), false},
+		{"page count", change(`"TotalCount":2`, `"TotalCount":8`), false},
+		{"no page completion", change(`"TotalCount":2,`, ""), false},
+		{"negative count", change(`"TotalCount":8`, `"TotalCount":-1`), false},
+		{"negative zero count", change(`"TotalCount":8`, `"TotalCount":-0`), false},
+		{"bad count", change(`"TotalCount":8`, `"TotalCount":"8"`), false},
+		{"overflowing count", change(`"TotalCount":8`, `"TotalCount":9223372036854775808`), false},
+		{"conflicting total", change(`"2974.26"`, "2974.26000001"), false},
+		{"rounded total", change(`"2974.26"`, "2974.260000001"), false},
+		{"duplicate total", change(`"2974.26"`, `2974.26,"totalcredits":1`), false},
+		{"groups alone", `{"Packages":[],"CreditGroups":[{"TotalCredits":"2974.26"}]}`, false},
+		{"capacity overflow", change(point, `{"PackageCode":"big","CapacityUnit":"credits","CycleTotalCapacity":92233720368,"CycleUsedCapacity":92233720368,"CycleRemainCapacity":0}`), false},
+		{"null expiry", change(`"TotalCount":8`, `"CycleEndTime":null`), false},
+		{"bad group type", change("[]", "{}"), false},
+		{"empty group", group("{}"), false},
+		{"missing identity", group(`{"ok":true,"UID":"uid"}`), false},
+		{"wrong group account", group(`{"GroupName":"x","user_id":"other"}`), false},
+		{"wrong group tenant", group(`{"GroupName":"x","TenantID":"other"}`), false},
+		{"unknown amount", group(`{"Credits":2974.26,"Balance":0}`), false},
+		{"group pagination", group(`{"GroupName":"x","HasMore":true}`), false},
+		{"group error", group(`{"GroupName":"x","Success":false}`), false},
+		{"duplicate group total", group(`{"Credits":3000,"TotalCredits":3000}`), false},
+		{"duplicate group remain", group(`{"RemainCredits":2974.26,"AvailableCredits":2974.26}`), false},
+		{"wrong group units", group(`{"Name":"fixture","OriginUnit":"point"}`), false},
+		{"group amount mismatch", group(`{"UsedCredits":25.74,"FrozenCredits":1}`), false},
+		{"group fields mismatch", group(`{"Credits":1000},{"TotalCredits":2000}`), false},
+		{"partial group total", group(`{"Credits":3000},{"Type":"missing"}`), false},
+		{"wrong group total", group(`{"TotalCredits":"2974.25"}`), false},
+		{"wrong group availability", group(`{"AvailableCredits":3000}`), false},
+		{"group overflow", group(`{"Credits":92233720368},{"Credits":1}`), false},
+		{"wrong group package", group(`{"Packages":[` + strings.Replace(pkg, "25.74", "0", 1) + `]}`), false},
+		{"duplicate group package", group(`{"Packages":[` + pkg + `]}, {"PackageCode":"p"}`), false},
+		{"wrong package ID", group(`{"PackageCode":"p","PackageId":"other"}`), false},
+		{"point package", group(`{"Packages":[` + point + `]}`), false},
+		{"combined references", group(`{"Packages":[` + pkg + `],"PackageCode":"p"}`), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Path != resourceSummaryPath {
+					t.Fatalf("unexpected lookup: %s", r.URL.Path)
+				}
+				return jsonResp(200, `{"code":0,"data":`+tc.data+"}"), nil
+			})
+			ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{AccessToken: "test", UID: "uid"}, 50, "deepseek-v4.1-flash")
+			if calls != 1 || ok != tc.allow || (tc.allow && err != nil) || (!tc.allow && !errors.Is(err, errReserveUnknown)) {
+				t.Fatalf("calls=%d allow=%t err=%v", calls, ok, err)
+			}
+			if tc.allow {
+				if got, err := reserveSummaryBalance([]byte(tc.data), "uid"); err != nil || got != 297426000000 {
+					t.Fatalf("unexpected fixed-point balance %d, err=%v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSummaryFrozenCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		size, used, remain, frozen string
+		want                       int64
+	}{
+		{"100", "40", "50", "10", 50 * reserveSummaryScale},
+		{"100", "40", "60", "10", 50 * reserveSummaryScale},
+		{"100", "40", "60", `"9.99999999"`, 50*reserveSummaryScale + 1},
+		{"100", "40", "60", "60", 0},
+		{"100", "40", "60", "60.00000001", -1},
+		{"100", "40", "50", "11", -1},
+		{"100", "40", "60", "false", -1},
+		{"100", "40", "60", "-1", -1},
+		{"100", "40", "60", "0.000000001", -1},
+		{"0", "92233720368", "92233720368", "2", -1},
+	} {
+		data := fmt.Sprintf(`{"Packages":[{"PackageCode":"p","CapacityUnit":"credits","CycleTotalCapacity":%s,
+			"CycleUsedCapacity":%s,"CycleRemainCapacity":%s,"CycleFrozenCapacity":%s}]}`, tc.size, tc.used, tc.remain, tc.frozen)
+		got, err := reserveSummaryBalance([]byte(data), "uid")
+		c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(200, `{"code":0,"data":`+data+"}"), nil
+		})
+		a := &auth.Auth{UID: "uid", AccessToken: "fixture"}
+		resp, displayErr := c.personalResources(a, 0)
+		ok, checkErr := c.CheckCreditReserve(context.Background(), a, 50, "")
+		if ok != (tc.want > 50*reserveSummaryScale) || (checkErr != nil) != (tc.want < 0) {
+			t.Errorf("unexpected admission for %+v: ok=%v err=%v", tc, ok, checkErr)
+		}
+		if tc.want < 0 {
+			if !errors.Is(err, errReserveUnknown) || !errors.Is(displayErr, errResourceUnknown) {
+				t.Errorf("invalid bill %+v accepted: reserve=%v display=%v", tc, err, displayErr)
+			}
+		} else if err != nil || got != tc.want || displayErr != nil || resp.summary.remain != tc.want || resp.summary.used != 40*reserveSummaryScale {
+			t.Errorf("bill %+v reserve=%d err=%v display=%+v err=%v", tc, got, err, resp, displayErr)
+		}
+	}
+}
+
 func TestCreditReserveFreeRequiresFreshExactChatID(t *testing.T) {
 	for _, tt := range []struct {
 		name, rows string
@@ -217,6 +347,7 @@ func TestCreditReserveEnterprise(t *testing.T) {
 		{`"limitNum":100,"credit":null`, false, true},
 		{`"limitNum":100`, false, true},
 		{`"limitNum":100,"credit":0,"cycleEndTime":"2001-01-02T15:04:05"`, false, true},
+		{`"limitNum":100,"credit":0,"cycleEndTime":null`, false, true},
 	} {
 		c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
 			b, err := io.ReadAll(r.Body)

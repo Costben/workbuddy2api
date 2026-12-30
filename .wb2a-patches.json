@@ -108,5 +108,12 @@
   "0107-stop-replay-and-stale-task-results.patch": "d2f2ebeffbec3701b95572d38dfdb21036101c5ce7fac13a859bd2e2b1fb7d90",
   "0108-credential-aliases-and-shared-wait.patch": "78c0be8733baa08b0eb95046006f154c4eef52e5e683fe91b6027d53c9bba2ff",
   "0109-pool-session-and-expiry-priority.patch": "36d084de9f34a218d4f2e30f300cfd54a2cfe8d1fcbf418257499948fe77a678",
-  "0110-model-diagnosis-and-conditional-priority.patch": "362bc31fb36515ad41fd5ecbd49fb8e0510cca04eb101115d007a40ea32e3268"
+  "0110-model-diagnosis-and-conditional-priority.patch": "362bc31fb36515ad41fd5ecbd49fb8e0510cca04eb101115d007a40ea32e3268",
+  "0111-billing-summaries-and-credit-expiry.patch": "72c1718869a337c6a8dfb8bd4be64d3582b434a8a6339cdcd43eb4bdf2b817a4",
+  "0112-buddy-travel-status-and-receipts.patch": "2a230f70a2ff11c26ca31511cae7ce401f070ff96f02153d7d6d55371bac84aa",
+  "0113-session-recovery-model-waits-and-account-limits.patch": "b3f28d3d1d1435554eee7648fe4998dafefe66d886d5f0125d5e69a56443119f",
+  "0114-credit-cycle-and-batch-expiry.patch": "599e83951a8294bc5b26f0e4c63f6eaa10db0fc4fcb3c162f5dd2c5999a8391c",
+  "0115-refresh-time-representation.patch": "a983c1587b81d8bba556eb2ee7b154b4589996682caa18b66bfcdc917fa612f7",
+  "0116-session-sync-and-stream-errors.patch": "969fb301d678aec66eb4d7e979f5afcd23f56fc6d17c94958fb36f7d2c1bc7c2",
+  "0117-billing-verification-and-channel-rejections.patch": "c6458baa99fd16f6710c684dcf279fdf25a889328483d0e797699350f5a1c772"
 }

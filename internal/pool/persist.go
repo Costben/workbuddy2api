@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -142,6 +143,7 @@ func (p *Pool) load() {
 	}
 	p.applyAccountsLocked(sf.Accounts)
 	p.primary = sf.Primary
+	p.active = sf.Active
 }
 
 // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
@@ -273,6 +275,8 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
 	p.applyAccountsLocked(s.Accounts)
 	p.primary = s.Primary
+	p.active = s.Active
+	p.alignActiveLocked()
 }
 
 // ensureInitialStateLocked 为首次有账号的池发布真实的本地快照（#598）。
@@ -294,8 +298,8 @@ func (p *Pool) ensureInitialStateLocked() {
 	}
 }
 
-// 先写完临时文件，再用同目录硬链接原子发布。若已有其他写入者抢先落盘，
-// Link 不会像 Rename 一样覆盖对方的快照；文件系统不支持时保留常规落盘路径。
+// 先写完同目录临时文件，再以不覆盖已有目标的方式发布。
+// 如果另一写入者先完成了发布，保留对方的快照。
 func publishInitialState(path string, sf stateFile) error {
 	raw, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
@@ -319,7 +323,7 @@ func publishInitialState(path string, sf stateFile) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Link(f.Name(), path); os.IsExist(err) {
+	if err = publishNewStateFile(f.Name(), path); os.IsExist(err) {
 		return nil
 	}
 	return err
@@ -433,6 +437,12 @@ func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
 	sf := stateFile{Accounts: map[string]stateAccount{}}
 	for _, realm := range []string{"cn", "global"} {
+		if len(p.active[realm]) > 0 {
+			if sf.Active == nil {
+				sf.Active = make(map[string][]string)
+			}
+			sf.Active[realm] = slices.Clone(p.active[realm])
+		}
 		if uid := p.primary[realm]; uid != "" {
 			if sf.Primary == nil {
 				sf.Primary = make(map[string]string)

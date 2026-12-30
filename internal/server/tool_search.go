@@ -62,7 +62,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route := r.PathValue("realm")
-	single := h.cfg.Pool.SingleAccountEnabled() || route != "" || r.Header.Get("X-WB-Search-Attempts") == "1"
+	single := h.cfg.Pool.FixedAccountsEnabled() || route != "" || r.Header.Get("X-WB-Search-Attempts") == "1"
 	if (req.Realm != "" && req.Realm != "cn" && req.Realm != "global") || (route != "" && route != req.Realm) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or inconsistent search realm"})
 		return
@@ -128,7 +128,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 			setSearchAccount(w, r, acct.UID)
 			resp, err = h.cfg.Upstream.AgentToolSearch(r.Context(), acct, upReq)
 		}) {
-			if h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+			if h.cfg.Pool.FixedAccountsEnabled() || !guard.more(r.Context()) {
 				break
 			}
 			if acct.CreditReserve > 0 {
@@ -139,8 +139,12 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 
 		var uerr *upstream.Error
 		if errors.As(err, &uerr) {
+			if uerr.RequestRejected() {
+				writeRequestRejection(w, uerr)
+				return
+			}
 			if upstream.StopAuthDispatch(uerr.Kind) {
-				h.noteAuthFailure(acct, uerr.Kind, false, origin)
+				h.noteAuthFailure(acct, uerr, false, origin)
 				writeSearchAuthFailure(w, uerr)
 				return
 			}
@@ -154,10 +158,10 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// 任何模式都保留上游的等待或拒绝，不重新提交搜索。
-			if single || h.cfg.Pool.SingleAccountEnabled() || uerr.StopsReplay() || (uerr.Status >= 200 && uerr.Status < 300) {
+			if single || h.cfg.Pool.FixedAccountsEnabled() || uerr.StopsReplay() || (uerr.Status >= 200 && uerr.Status < 300) {
 				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
 				status := uerr.Status
-				if uerr.Kind == upstream.ErrSoftRate || uerr.Kind == upstream.ErrUpstreamQueue {
+				if uerr.Kind.Throttled() {
 					status = http.StatusTooManyRequests
 				} else if status < 400 || status > 599 {
 					status = http.StatusBadGateway
@@ -211,7 +215,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 				if h.availability(w, req.Realm, "", nil) == "" {
 					setRetryAfter(w, resp.RetryAfter)
 				}
-				if single || h.cfg.Pool.SingleAccountEnabled() {
+				if single || h.cfg.Pool.FixedAccountsEnabled() {
 					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": 15001})
 				} else {
 					// 保留旧版多账号调用方使用的字符串错误码。
@@ -233,7 +237,16 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if guard.renewal != nil {
+		setSearchAccount(w, r, guard.authUID)
+		guard.renewal.write(w, true)
+		return
+	}
 	if guard.refusal != nil {
+		if guard.refusal.RequestRejected() {
+			writeRequestRejection(w, guard.refusal)
+			return
+		}
 		setSearchAccount(w, r, guard.authUID)
 		if upstream.StopAuthDispatch(guard.refusal.Kind) {
 			writeSearchAuthFailure(w, guard.refusal)
@@ -243,7 +256,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if guard.denied > 0 && lastStatus == 0 && lastBody == "" {
-		reserveUnavailable(w)
+		guard.reserveUnavailable(w)
 		return
 	}
 	status := http.StatusServiceUnavailable
@@ -263,5 +276,8 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeSearchAuthFailure(w http.ResponseWriter, ue *upstream.Error) {
+	if ue.AccessExpired() {
+		setRetryAfter(w, ue.RetryAfter)
+	}
 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": ue.Msg, "code": ue.Kind.String()})
 }

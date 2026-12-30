@@ -16,22 +16,53 @@ import (
 	"workbuddy2api/internal/auth"
 )
 
-const resourceSummaryPath = "/billing/meter/get-user-resource-summary"
+const (
+	resourceSummaryPath = "/billing/meter/get-user-resource-summary"
+	resourcePaidPath    = "/billing/meter/get-user-resource-paid-packages"
+	resourceFreePath    = "/billing/meter/get-user-resource-free-packages"
+)
 
 var errResourceUnknown = errors.New("billing data could not be verified")
 
 // ErrUnlimitedEnterprise 表示该企业账号没有数值额度，不能作为零余额回写。
 var ErrUnlimitedEnterprise = errors.New("enterprise quota is unlimited")
 
-// 仅在缺失到期且需要分桶时，按汇总中出现的商品编号补查相应批次。
-// 新商品不依赖此表即可参与汇总。每一类最多一次请求，失败不再切换端点。
-var resourceCategories = map[string]string{
-	"TCACA_code_002_AkiJS3ZHF5": "paid", "TCACA_code_009_0XmEQc2xOf": "paid",
-	"TCACA_code_023_4xbGhMrE6q": "paid", "TCACA_code_026_BaESVICNoi": "paid",
-	"TCACA_code_027_0FCGVA6vSa": "paid", "TCACA_code_038_OhvqZtiPKr": "paid",
-	"TCACA_code_007_nzdH5h4Nl0": "free", "TCACA_code_008_cfWoLwvjU4": "free",
-	"TCACA_code_028_NtpWi0jzXs": "free", "TCACA_code_029_6wCGEWquYy": "free",
-	"TCACA_code_030_BjSt89qTvr": "free",
+type expiryRule uint8
+
+const (
+	resourceFirst expiryRule = iota // 奖励、加油包和未识别的套餐沿用原有截止顺序
+	cycleCapped                     // 取本期结束和资源截止中更早的一个
+	monthlyCycle                    // 免费月包仅有多年有效的资源截止时，无法确定本期截止
+)
+
+// 只为汇总中出现且需要分桶的套餐补查批次。每类最多一次，查询失败不切换端点。
+// 未知商品照常参与余额汇总，不根据金额推测商品类型或月底日期。
+var resourceCategories = map[string]struct {
+	path string
+	rule expiryRule
+}{
+	"TCACA_code_001_PqouKr6QWV": {resourceFreePath, cycleCapped},
+	"TCACA_code_002_AkiJS3ZHF5": {resourcePaidPath, cycleCapped},
+	"TCACA_code_003_FAnt7lcmRT": {resourcePaidPath, cycleCapped},
+	"TCACA_code_005_maRGyrHhw1": {resourcePaidPath, cycleCapped},
+	"TCACA_code_006_DbXS0lrypC": {resourceFreePath, resourceFirst},
+	"TCACA_code_007_nzdH5h4Nl0": {resourceFreePath, resourceFirst},
+	"TCACA_code_008_cfWoLwvjU4": {resourceFreePath, monthlyCycle},
+	"TCACA_code_009_0XmEQc2xOf": {resourcePaidPath, resourceFirst},
+	"TCACA_code_023_4xbGhMrE6q": {resourcePaidPath, cycleCapped},
+	"TCACA_code_026_BaESVICNoi": {resourcePaidPath, cycleCapped},
+	"TCACA_code_027_0FCGVA6vSa": {resourcePaidPath, cycleCapped},
+	"TCACA_code_028_NtpWi0jzXs": {resourceFreePath, resourceFirst},
+	"TCACA_code_029_6wCGEWquYy": {resourceFreePath, resourceFirst},
+	"TCACA_code_030_BjSt89qTvr": {resourceFreePath, resourceFirst},
+	"TCACA_code_035_ArVxJcGDsm": {resourceFreePath, monthlyCycle},
+	"TCACA_code_036_lupO5WgNdG": {resourcePaidPath, resourceFirst},
+	"TCACA_code_037_WxOD3MpI2o": {resourceFreePath, cycleCapped},
+	"TCACA_code_038_OhvqZtiPKr": {resourcePaidPath, resourceFirst},
+	"TCACA_code_039_KRcQj7wUat": {resourceFreePath, cycleCapped},
+	"TCACA_code_040_mi9rCYg46x": {resourceFreePath, cycleCapped},
+	"TCACA_code_043_6oIkxT7Z0S": {resourcePaidPath, cycleCapped},
+	"TCACA_code_053_E7ena9i4Ov": {resourceFreePath, resourceFirst},
 }
 
 // 先按八位小数定点求和，最后一次性转成现有整数接口的单位。
@@ -59,13 +90,19 @@ func (f resourceFields) get(keys ...string) json.RawMessage {
 	return nil
 }
 
-func (f resourceFields) ownedBy(uid string) bool {
+func (f resourceFields) ownedBy(uid, enterpriseID string) bool {
 	for _, k := range []string{"uid", "userid", "user_id"} {
 		if raw := f[k]; raw != nil {
 			var user string
 			if json.Unmarshal(raw, &user) != nil || user == "" || user != uid {
 				return false
 			}
+		}
+	}
+	for _, key := range []string{"enterpriseid", "tenantid", "enterprise_id", "tenant_id"} {
+		var id string
+		if raw := f[key]; raw != nil && (raw[0] != '"' || json.Unmarshal(raw, &id) != nil || id != enterpriseID) {
+			return false
 		}
 	}
 	return true
@@ -89,22 +126,47 @@ type resourcePage struct {
 	source json.RawMessage
 }
 
-func resourceList(raw json.RawMessage, uid, enterpriseID string) (resourcePage, error) {
-	if !reserveValidFields(context.Background(), raw) {
+func resourceCount(raw json.RawMessage, allowString bool) (uint64, bool) {
+	value := string(raw)
+	if allowString && len(raw) > 0 && raw[0] == '"' {
+		if json.Unmarshal(raw, &value) != nil || len(value) > 10 {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseUint(value, 10, 64)
+	return n, err == nil
+}
+
+// 只有批次明细响应允许字符串页码。所有分页标志仍须证明这是完整的单页。
+func (f resourceFields) completePage(size int, detail bool) bool {
+	if (f.get("pagenumber", "pagesize") != nil && f.get("totalcount", "totalpages", "hasmore") == nil) ||
+		(f["hasmore"] != nil && string(f["hasmore"]) != "false") {
+		return false
+	}
+	for key, want := range map[string]int{"totalcount": size, "pagenumber": 1, "totalpages": 1} {
+		if raw := f[key]; raw != nil {
+			if n, ok := resourceCount(raw, detail); !ok || n != uint64(want) {
+				return false
+			}
+		}
+	}
+	if raw := f["pagesize"]; raw != nil {
+		n, ok := resourceCount(raw, detail)
+		return ok && n >= uint64(max(1, size)) && n <= math.MaxInt
+	}
+	return true
+}
+
+func resourceList(raw json.RawMessage, uid, enterpriseID string, detail bool) (resourcePage, error) {
+	if !validBillingFields(context.Background(), raw, billingDisplay) {
 		return resourcePage{}, errResourceUnknown
 	}
 	for range 5 {
 		page, err := decodeResource(raw)
-		if err != nil || !page.ownedBy(uid) || page["error"] != nil ||
+		if err != nil || !page.ownedBy(uid, enterpriseID) || page["error"] != nil ||
 			(page["success"] != nil && string(page["success"]) != "true") ||
 			(page["ok"] != nil && string(page["ok"]) != "true") {
 			break
-		}
-		for _, key := range []string{"enterpriseid", "tenantid", "enterprise_id", "tenant_id"} {
-			var id string
-			if raw := page[key]; raw != nil && (json.Unmarshal(raw, &id) != nil || id != enterpriseID) {
-				return resourcePage{}, errResourceUnknown
-			}
 		}
 		if code := page["code"]; code != nil {
 			switch string(code) {
@@ -131,18 +193,8 @@ func resourceList(raw json.RawMessage, uid, enterpriseID string) (resourcePage, 
 		if list := page[kind]; list != nil {
 			var rows []json.RawMessage
 			if enterpriseID != "" || page.get("data", "response") != nil || json.Unmarshal(list, &rows) != nil || rows == nil ||
-				(page.get("pagenumber", "pagesize") != nil && page.get("totalcount", "totalpages", "hasmore") == nil) ||
-				(page["totalcount"] != nil && string(page["totalcount"]) != strconv.Itoa(len(rows))) ||
-				(page["hasmore"] != nil && string(page["hasmore"]) != "false") ||
-				(page["pagenumber"] != nil && string(page["pagenumber"]) != "1") ||
-				(page["totalpages"] != nil && string(page["totalpages"]) != "1") {
+				!page.completePage(len(rows), detail && kind == "accounts") {
 				break
-			}
-			if rawSize := page["pagesize"]; rawSize != nil {
-				size, err := strconv.Atoi(string(rawSize))
-				if err != nil || size < max(1, len(rows)) {
-					break
-				}
 			}
 			return resourcePage{kind, rows, raw}, nil
 		}
@@ -152,6 +204,63 @@ func resourceList(raw json.RawMessage, uid, enterpriseID string) (resourcePage, 
 		raw = page.get("data", "response")
 	}
 	return resourcePage{}, errResourceUnknown
+}
+
+// 账单的外层 code=401 可能只重复 HTTP 状态。检查与面板相同的错误层，
+// 不采信元数据或回显字段。第二个返回值表示这些对象能否被明确解析。
+func billingRateCode(raw []byte, header http.Header) (string, bool) {
+	for key, values := range header {
+		if strings.EqualFold(key, "WWW-Authenticate") && strings.TrimSpace(strings.Join(values, "")) != "" {
+			return "", true
+		}
+	}
+	valid := true
+	object := func(data []byte) resourceFields {
+		if len(data) == 0 || data[0] != '{' {
+			return nil
+		}
+		fields, ok := uniqueResponseObject(data)
+		valid = valid && ok
+		return fields
+	}
+	root := object(bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("\xef\xbb\xbf"))))
+	failure := object(root["error"])
+	nodes := []resourceFields{root, failure, object(root["data"]), object(root["exterror"]), object(failure["data"])}
+	if !valid {
+		return "", false
+	}
+	value := func(raw json.RawMessage) string {
+		var text string
+		if len(raw) != 0 && raw[0] == '"' && json.Unmarshal(raw, &text) == nil {
+			return strings.TrimSpace(text)
+		}
+		return string(raw)
+	}
+	switch strings.ToLower(value(root["error"])) {
+	case "401", "invalid_token", "auth_rejected", "unauthorized":
+		return "", true
+	}
+	rate := ""
+	for i, node := range nodes {
+		for _, key := range []string{"code", "errcode", "error_code"} {
+			switch value(node[key]) {
+			case "", "0", "200", "400":
+			case "401":
+				if i != 0 || key != "code" {
+					return "", true
+				}
+			case "429":
+				rate = "429"
+			case "6020":
+				if rate == "" {
+					rate = "6020"
+				}
+			default:
+				return "", true
+			}
+		}
+	}
+	return rate, true
 }
 
 func (c *Client) resourcePage(a *auth.Auth, path string, body map[string]any) (resourcePage, error) {
@@ -188,11 +297,44 @@ func (c *Client) resourcePage(a *auth.Auth, path string, body map[string]any) (r
 		return resourcePage{}, errors.New("billing connection failed")
 	}
 	defer resp.Body.Close()
+	if ue := redirectError(resp.StatusCode); ue != nil {
+		ue.RetryAfter, _ = ParseRetryAfter(resp.Header)
+		return resourcePage{}, ue
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
-	if err != nil || len(raw) > 1<<20 || !current() {
+	if !current() {
+		return resourcePage{}, errResourceUnknown
+	}
+	// 缓存或截断的账单不能确认登录失败，也不能作为余额恢复证据。
+	age := resp.Header.Values("Age")
+	if err != nil || len(raw) > 1<<20 || len(age) > 1 || len(age) == 1 && age[0] != "0" {
+		wait, _ := ParseRetryAfter(resp.Header)
+		if ue := incompleteRejection(resp); ue != nil {
+			ue.RetryAfter = wait
+			return resourcePage{}, ue
+		}
+		if wait > 0 {
+			return resourcePage{}, &Error{Status: resp.StatusCode, Kind: ErrServer, Msg: "billing request failed", RetryAfter: wait}
+		}
 		return resourcePage{}, errResourceUnknown
 	}
 	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+		if IsAuthFailure(ue.Kind) {
+			code, valid := billingRateCode(raw, resp.Header)
+			// 路由错误或字段冲突的回执不能证明登录失效。
+			if !valid || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+				wait, _ := ParseRetryAfter(resp.Header)
+				return resourcePage{}, &Error{Status: resp.StatusCode, Kind: ErrAuthGateway, Msg: authSummary(ErrAuthGateway), RetryAfter: wait}
+			}
+			if resp.StatusCode == http.StatusUnauthorized && ue.Kind == ErrAuthRejected {
+				switch code {
+				case "429":
+					ue.Kind, ue.Code = ErrSoftRate, code
+				case "6020":
+					ue.Kind, ue.Code = ErrUpstreamQueue, code
+				}
+			}
+		}
 		// 部分资源信封使用 code:200，只有完整的成功清单才接受。
 		if resp.StatusCode != http.StatusOK || ue.Code != "200" {
 			if !StopAuthDispatch(ue.Kind) {
@@ -204,7 +346,7 @@ func (c *Client) resourcePage(a *auth.Auth, path string, body map[string]any) (r
 	if resp.StatusCode != http.StatusOK {
 		return resourcePage{}, errResourceUnknown
 	}
-	return resourceList(raw, account.UID, account.EnterpriseID)
+	return resourceList(raw, account.UID, account.EnterpriseID, path == resourcePaidPath || path == resourceFreePath)
 }
 
 // 企业 credit 是已用额度。无限额没有可加总的数值，调用方应保持未知。
@@ -233,28 +375,145 @@ func (c *Client) enterpriseResources(a *auth.Auth, soon time.Duration) (*userRes
 		return nil, errResourceUnknown
 	}
 	totals := resourceTotals{size: size, used: used, remain: max(0, size-used)}
-	expiry := resourceExpiry(fields.get("cycleendtime", "cycleresettime"))
+	expiry := fields.expiry(nil, "cycleendtime", "cycleresettime")
 	if soon > 0 && !expiry.IsZero() && totals.remain > 0 {
 		totals.dated = []resourceItem{{remain: totals.remain, expiry: expiry}}
 	}
 	return &userResourceResp{summary: &totals}, nil
 }
 
-func resourceExpiry(raw json.RawMessage) time.Time {
-	value := strings.Trim(string(raw), "\"")
-	if n, err := strconv.ParseInt(value, 10, 64); err == nil && n > 0 {
+func resourceExpiry(raw json.RawMessage, strictEpoch bool) time.Time {
+	value := string(raw)
+	if len(raw) > 0 && raw[0] == '"' {
+		if json.Unmarshal(raw, &value) != nil {
+			return time.Time{}
+		}
+		value = strings.TrimSpace(value)
+	}
+	if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if len(value) > 13 || value[0] == '+' || n <= 0 {
+			return time.Time{}
+		}
+		// 周期包和旧 Accounts 外层周期仅接受秒或毫秒时间戳，避免占位值阻断补查。
+		if strictEpoch && (value[0] == '0' || (len(value) != 10 && len(value) != 13)) {
+			return time.Time{}
+		}
 		if n >= 1e12 {
 			n /= 1000
 		}
-		if n < 253402214400 {
-			return time.Unix(n, 0)
-		}
+		return time.Unix(n, 0)
 	}
-	if t, err := time.Parse(time.RFC3339, value); err == nil {
+	if len(value) == len(time.DateOnly) {
+		t, _ := time.ParseInLocation(time.DateOnly, value, softRateResetLoc)
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, strings.Replace(value, " ", "T", 1)); err == nil {
 		return t
 	}
 	t, _ := time.ParseInLocation(packageEndLayout, strings.Replace(value, "T", " ", 1), softRateResetLoc)
 	return t
+}
+
+func (f resourceFields) expiry(slice resourceFields, keys ...string) time.Time {
+	return f.firstExpiry(slice, false, keys...)
+}
+
+// 空值、0 或无效时间不能遮住后续有效字段。同名优先使用外层，
+// 已经过期的真实时间仍然有效，不能跳过它把余额计入未来批次。
+func (f resourceFields) firstExpiry(slice resourceFields, strictEpoch bool, keys ...string) time.Time {
+	for _, key := range keys {
+		for _, raw := range []json.RawMessage{f[key], slice[key]} {
+			if raw != nil {
+				if at := resourceExpiry(raw, strictEpoch); at.Unix() > 0 && at.Unix() < 253402214400 {
+					return at
+				}
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func (f resourceFields) singlePeriod(uid string) (resourceFields, error) {
+	var periods []json.RawMessage
+	if raw := f["sliceperiodusagedetails"]; raw == nil || json.Unmarshal(raw, &periods) != nil || len(periods) != 1 {
+		return nil, nil
+	}
+	period, err := decodeResource(periods[0])
+	if err != nil || !period.ownedBy(uid, "") {
+		return nil, errResourceUnknown
+	}
+	return period, nil
+}
+
+func (rule expiryRule) deadline(f, period resourceFields, legacy bool) time.Time {
+	recurring := rule != resourceFirst
+	// 旧 Accounts 未明确按周期计费时仍优先取外层 CycleEndTime。
+	var cycle time.Time
+	if legacy && !recurring {
+		if outer := f.firstExpiry(nil, true, "cycleendtime"); !outer.IsZero() {
+			return outer
+		}
+		cycle = period.expiry(nil, "cycleendtime")
+	} else {
+		cycle = f.firstExpiry(period, recurring, "cycleendtime")
+	}
+	if cycle.IsZero() && rule == monthlyCycle {
+		return time.Time{}
+	}
+	resource := f.firstExpiry(period, recurring, "deductionendtime", "expiredtime")
+	if resource.IsZero() || (recurring && !cycle.IsZero() && cycle.Before(resource)) {
+		return cycle
+	}
+	return resource
+}
+
+func (f resourceFields) accountExpiry(period resourceFields) time.Time {
+	var code string
+	_ = json.Unmarshal(f["packagecode"], &code)
+	return resourceCategories[code].rule.deadline(f, period, true)
+}
+
+// 多条同码明细可能跨月、跨年，汇总中的某个截止无法代表它们全部。
+func (f resourceFields) packageExpiry(code string, period resourceFields, summary bool) time.Time {
+	category := resourceCategories[code]
+	if summary && category.path != "" {
+		if n, ok := resourceCount(f["totalcount"], true); ok && n > 1 && n <= 9_999_999_999 {
+			return time.Time{}
+		}
+	}
+	return category.rule.deadline(f, period, false)
+}
+
+// 一次性包明细有时显式返回全零周期。仅接受自身有精确正容量和正余额的整包，
+// 仍须经过后续容量、用量和同码汇总核对，不能用更大的整包余额覆盖有效周期。
+func (f resourceFields) oneOffDetail() (bool, error) {
+	for _, key := range []string{"capacitysizeprecise", "capacityremainprecise"} {
+		if f[key] == nil {
+			return false, nil
+		}
+		n, err := reserveSummaryAmount(f[key])
+		if err != nil {
+			return false, errResourceUnknown
+		}
+		if n == 0 {
+			return false, nil
+		}
+	}
+	for _, key := range []string{"cyclecapacityremainprecise", "cycleremaincapacity", "cyclecapacityremain",
+		"cyclecapacitysizeprecise", "cycletotalcapacity", "cyclecapacitysize",
+		"cyclecapacityusedprecise", "cycleusedcapacity", "cyclecapacityused"} {
+		if f[key] == nil {
+			continue
+		}
+		n, err := reserveSummaryAmount(f[key])
+		if err != nil {
+			return false, errResourceUnknown
+		}
+		if n != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
@@ -263,16 +522,24 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
 	var sum int64
 	for _, raw := range page.rows {
 		f, err := decodeResource(raw)
-		if err != nil || !f.ownedBy(uid) {
+		if err != nil || !f.ownedBy(uid, "") {
 			return nil, errResourceUnknown
 		}
+		slice, err := f.singlePeriod(uid)
+		if err != nil {
+			return nil, err
+		}
 		credit, point := false, false
-		for _, name := range []string{"capacityunit", "originunit"} {
-			if v := f[name]; v != nil {
-				switch strings.ToLower(string(v)) {
-				case "\"credit\"", "\"credits\"":
+		for _, v := range []json.RawMessage{f["capacityunit"], f["originunit"], slice["capacityunit"], slice["originunit"]} {
+			if v != nil {
+				var unit string
+				if json.Unmarshal(v, &unit) != nil {
+					return nil, errResourceUnknown
+				}
+				switch strings.ToLower(strings.TrimSpace(unit)) {
+				case "credit", "credits":
 					credit = true
-				case "\"point\"", "\"points\"":
+				case "point", "points":
 					point = true
 				default:
 					return nil, errResourceUnknown
@@ -291,22 +558,29 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
 			return nil, errResourceUnknown
 		}
 		seen[strings.ToLower(p.code)] = true
-		var slices []json.RawMessage
-		if json.Unmarshal(f["sliceperiodusagedetails"], &slices) == nil && len(slices) == 1 {
-			slice, err := decodeResource(slices[0])
-			if err != nil {
-				return nil, err
-			}
-			for k, v := range slice {
-				if f[k] == nil {
-					f[k] = v
-				}
+		p.expiry = f.packageExpiry(p.code, slice, page.kind == "packages")
+		for k, v := range slice {
+			if f[k] == nil {
+				f[k] = v
 			}
 		}
 		// 周期用量不全时不能混入整包余额，否则会高估本周期的可用额度。
 		remain := f.get("cyclecapacityremainprecise", "cycleremaincapacity", "cyclecapacityremain")
 		size := f.get("cyclecapacitysizeprecise", "cycletotalcapacity", "cyclecapacitysize")
 		used := f.get("cyclecapacityusedprecise", "cycleusedcapacity", "cyclecapacityused")
+		frozen, err := summaryFrozen(f["cyclefrozencapacity"])
+		if err != nil || frozen > 0 && (size == nil || used == nil || remain == nil) {
+			return nil, errResourceUnknown
+		}
+		if page.kind == "accounts" && remain != nil && frozen == 0 && zeroResourceField(remain) && zeroResourceField(size) && zeroResourceField(used) {
+			oneOff, err := f.oneOffDetail()
+			if err != nil {
+				return nil, err
+			}
+			if oneOff {
+				remain = nil
+			}
+		}
 		for _, prefix := range []string{"capacity", "sliceperiodcapacity"} {
 			if remain != nil || !zeroResourceField(size) || !zeroResourceField(used) {
 				break
@@ -316,10 +590,9 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
 			used = f.get(prefix+"usedprecise", prefix+"used")
 		}
 		p.remain, err = reserveSummaryAmount(remain)
-		if err != nil || p.remain > math.MaxInt64-sum {
+		if err != nil {
 			return nil, errResourceUnknown
 		}
-		sum += p.remain
 		if used != nil {
 			p.used, err = reserveSummaryAmount(used)
 			if err != nil || p.used > math.MaxInt64-p.remain {
@@ -328,14 +601,24 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
 		}
 		if size != nil {
 			p.size, err = reserveSummaryAmount(size)
-			if err != nil || p.remain > p.size || (used != nil && p.used != p.size-p.remain) {
+			if err != nil || p.remain > p.size {
 				return nil, errResourceUnknown
 			}
-			p.used = p.size - p.remain
+			if used == nil {
+				p.used = p.size - p.remain
+			} else {
+				p.remain, err = availableCycleCredits(p.size, p.used, p.remain, frozen)
+				if err != nil {
+					return nil, errResourceUnknown
+				}
+			}
 		} else if used != nil {
 			p.size = p.remain + p.used
 		}
-		p.expiry = resourceExpiry(f.get("deductionendtime", "expiredtime", "cycleendtime"))
+		if p.remain > math.MaxInt64-sum {
+			return nil, errResourceUnknown
+		}
+		sum += p.remain
 		items = append(items, p)
 	}
 	if len(page.rows) > 0 && len(items) == 0 {
@@ -350,6 +633,11 @@ func zeroResourceField(raw json.RawMessage) bool {
 	}
 	amount, err := reserveSummaryAmount(raw)
 	return err == nil && amount == 0
+}
+
+func freeSlicePeriod(now time.Time) (string, string) {
+	day := now.In(softRateResetLoc).Format(time.DateOnly)
+	return day + " 00:00:00", day + " 23:59:59"
 }
 
 func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResourceResp, error) {
@@ -367,17 +655,38 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
 		if json.Unmarshal(page.source, &resp.Response.Data) != nil {
 			return nil, errResourceUnknown
 		}
+		// 统一过滤资源点，确保余额、套餐数和到期分桶使用同一批积分包。
+		credits := resp.Response.Data.Accounts[:0]
 		for i, acct := range resp.Response.Data.Accounts {
 			f, err := decodeResource(page.rows[i])
+			if err != nil || !f.ownedBy(a.UID, "") {
+				return nil, errResourceUnknown
+			}
+			period, err := f.singlePeriod(a.UID)
+			if err != nil {
+				return nil, err
+			}
+			var unit, origin string
+			if (period["capacityunit"] != nil && json.Unmarshal(period["capacityunit"], &unit) != nil) ||
+				(period["originunit"] != nil && json.Unmarshal(period["originunit"], &origin) != nil) {
+				return nil, errResourceUnknown
+			}
+			if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) || !isCreditPackage(unit, origin) {
+				continue
+			}
 			key := "capacityremain"
 			if acct.CycleCapacitySize > 0 {
 				key = "cyclecapacityremain"
 			}
-			if err != nil || !f.ownedBy(a.UID) || (isCreditPackage(acct.CapacityUnit, acct.OriginUnit) &&
-				(f[key] == nil || string(f[key]) == "null")) {
+			if f[key] == nil || string(f[key]) == "null" {
 				return nil, errResourceUnknown
 			}
+			if soon > 0 {
+				acct.expiry = f.accountExpiry(period)
+			}
+			credits = append(credits, acct)
 		}
+		resp.Response.Data.Accounts = credits
 		return &resp, nil
 	}
 	packages, err := resourceItems(page, a.UID)
@@ -385,7 +694,6 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
 		return nil, err
 	}
 	totals := resourceTotals{count: len(packages)}
-	now := time.Now()
 	missing := make(map[string]int64)
 	for _, p := range packages {
 		if p.used > math.MaxInt64-totals.used || p.size > math.MaxInt64-totals.size {
@@ -402,10 +710,10 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
 			}
 		}
 	}
-	for _, kind := range []string{"paid", "free"} {
+	for _, path := range []string{resourcePaidPath, resourceFreePath} {
 		var codes []string
 		for code := range missing {
-			if resourceCategories[code] == kind {
+			if resourceCategories[code].path == path {
 				codes = append(codes, code)
 			}
 		}
@@ -414,16 +722,15 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
 		}
 		sort.Strings(codes)
 		body := map[string]any{"PageNumber": 1, "PageSize": 200, "Status": []int{0, 3}, "PackageCodes": codes}
-		if kind == "paid" {
+		if path == resourcePaidPath {
 			body["NeedRenewInfo"] = true
 		} else {
-			body["SlicePeriodStartTime"] = now.Format("2006-01-02") + " 00:00:00"
-			body["SlicePeriodEndTime"] = now.Format("2006-01-02") + " 23:59:59"
+			body["SlicePeriodStartTime"], body["SlicePeriodEndTime"] = freeSlicePeriod(time.Now())
 		}
 		if !current() {
 			return nil, errResourceUnknown
 		}
-		page, err := c.resourcePage(a, "/billing/meter/get-user-resource-"+kind+"-packages", body)
+		page, err := c.resourcePage(a, path, body)
 		if err != nil {
 			return nil, err
 		}

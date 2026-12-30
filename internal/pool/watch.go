@@ -128,6 +128,8 @@ func (p *Pool) restoreAuthDir(dir string) (string, bool) {
 	p.byUID = pending.byUID
 	p.quarantined = pending.quarantined
 	p.primary = pending.primary
+	p.active = pending.active
+	p.alignActiveLocked()
 	p.persistFails = pending.persistFails
 	if pending.dirty.Load() {
 		p.dirty.Store(true)

@@ -33,10 +33,10 @@ func reserveAuth(uid string, n int64) *auth.Auth {
 }
 
 type reserveTransport struct {
-	balance, price       string
-	onCheck              func()
-	onSend               func()
-	probes, models, sent atomic.Int32
+	balance, price, summary string
+	onCheck                 func()
+	onSend                  func()
+	probes, models, sent    atomic.Int32
 }
 
 func (x *reserveTransport) client() *upstream.Client {
@@ -52,6 +52,9 @@ func (x *reserveTransport) client() *upstream.Client {
 			}
 			x.probes.Add(1)
 			body = fmt.Sprintf(`{"code":0,"data":{"Packages":[{"PackageCode":"test","CapacityUnit":"credits","CycleTotalCapacity":%[1]s,"CycleUsedCapacity":0,"CycleRemainCapacity":%[1]s}]}}`, x.balance)
+			if x.summary != "" {
+				body = x.summary
+			}
 			kind = "application/json"
 		case r.URL.Path == "/v3/config":
 			x.models.Add(1)
@@ -105,6 +108,38 @@ func TestCreditReserveAdmission(t *testing.T) {
 			}
 			if s, _ := h.cfg.Pool.Status(a.UID); s.Cooling || s.Disabled || s.ManualDisabled || len(h.cfg.Pool.AvailableUIDs()) != 1 {
 				t.Fatal("refusal changed health or leaked lease")
+			}
+		})
+	}
+}
+
+func TestCreditReserveSummaryWithBillingMetadata(t *testing.T) {
+	const summary = `{"code":0,"data":{"UserID":"local","TotalCredits":"2974.26","CreditGroups":[],"TotalCount":1,
+		"Packages":[{"PackageCode":"fixture","CapacityUnit":"credits","TotalCount":3,
+			"CycleTotalCapacity":"3000","CycleUsedCapacity":"25.74","CycleFrozenCapacity":"0","CycleRemainCapacity":"2974.26"}]}}`
+	body := strings.Replace(reserveChatBody, "glm-5.2", "deepseek-v4.1-flash", 1)
+	for _, tc := range []struct {
+		name, bill string
+		status     int
+		sent       int32
+	}{
+		{"verified", summary, 200, 7},
+		{"partial", strings.Replace(summary, `"TotalCount":1`, `"TotalCount":2`, 1), 503, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &reserveTransport{summary: tc.bill, price: "x0"}
+			h := newSearchHandler(fake.client(), reserveAuth("local", 50))
+			for range 7 {
+				res := postWithReserve(h, "/v1/chat/completions", body)
+				if res.Code != tc.status {
+					t.Fatalf("code=%d body=%s", res.Code, res.Body)
+				}
+				if tc.status == 503 {
+					assertJSONErrorCode(t, res.Body.String(), "credit_reserve")
+				}
+			}
+			if fake.probes.Load() != 7 || fake.models.Load() != 0 || fake.sent.Load() != tc.sent {
+				t.Fatalf("probes=%d models=%d sent=%d", fake.probes.Load(), fake.models.Load(), fake.sent.Load())
 			}
 		})
 	}

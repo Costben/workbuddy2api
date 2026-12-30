@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -21,9 +22,13 @@ func captureIdentity(a *auth.Auth) dispatchIdentity {
 
 // 只接受这一次请求使用的凭据。延迟的拒绝不能覆盖已经替换的登录状态。
 // 账号访问受限、凭据撤销、访问令牌过期与普通 401 各自保留独立原因。
-func (h *Handler) noteAuthFailure(a *auth.Auth, kind upstream.ErrKind, refresh bool, origin dispatchIdentity) {
+func (h *Handler) noteAuthFailure(a *auth.Auth, ue *upstream.Error, refresh bool, origin dispatchIdentity) {
+	kind := ue.Kind
 	reason := upstream.AuthFailureReason(kind)
 	if a == nil || reason == "" {
+		return
+	}
+	if !refresh && ue.AccessExpired() && h.cfg.Pool.NoteAccessExpiry(a, origin.current, ue.RetryAfter) {
 		return
 	}
 	if kind == upstream.ErrAccountRestricted {
@@ -39,8 +44,21 @@ func (h *Handler) noteAuthFailure(a *auth.Auth, kind upstream.ErrKind, refresh b
 // 客户端通过了网关鉴权。上游凭据问题不能映射成客户端 API Key 错误，
 // 也不能透传响应头、上游原文或其他账号信息。
 func writeAuthFailure(w http.ResponseWriter, ue *upstream.Error) {
+	if ue.AccessExpired() {
+		setRetryAfter(w, ue.RetryAfter)
+	}
 	writeOpenAIErrorHint(w, http.StatusServiceUnavailable, ue.Kind.String(), ue.Msg,
 		upstream.GatewayHint(ue.Kind, ue.Msg, upstream.HintContext{}))
+}
+
+// 已写出 SSE 时，流处理器已转发唯一一帧脱敏错误。此处只登记终态，
+// 不追加第二条错误，不解除已有的会话绑定，也不记录账号失败。
+func writeRequestRejection(w http.ResponseWriter, ue *upstream.Error) int {
+	if w != nil {
+		w.Header().Del("X-WB-Group-Account")
+		writeJSON(w, http.StatusBadRequest, json.RawMessage(ue.RedactedBody()))
+	}
+	return http.StatusBadRequest
 }
 
 // Search and media endpoints can report depleted credits inside an HTTP
@@ -52,12 +70,12 @@ func explicitCreditRefusal(ue *upstream.Error) bool {
 // 流式转发和聚合共享分类，且都只处理一次。已收到响应帧，不能重新派发。
 func (h *Handler) noteChatFrameError(a *auth.Auth, model string, ue *upstream.Error, origin dispatchIdentity) int {
 	if upstream.IsAuthFailure(ue.Kind) {
-		h.noteAuthFailure(a, ue.Kind, false, origin)
+		h.noteAuthFailure(a, ue, false, origin)
 		return http.StatusServiceUnavailable
 	}
 	h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
 	switch ue.Kind {
-	case upstream.ErrSoftRate, upstream.ErrUpstreamQueue:
+	case upstream.ErrSoftRate, upstream.ErrUpstreamQueue, upstream.ErrModelBusy:
 		return http.StatusTooManyRequests
 	case upstream.ErrHardCredit, upstream.ErrWafBlock, upstream.ErrAccountFault:
 		return http.StatusServiceUnavailable

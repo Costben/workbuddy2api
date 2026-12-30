@@ -68,6 +68,7 @@ const (
 	ErrAccountRestricted
 	ErrAuthGateway // 身份网关的 HTML 拒绝页。停止本次请求，不记为凭据失败。
 	ErrAuthRealm   // 本地配置停用了凭据所属版本。不得把凭据发往其它版本。
+	ErrModelBusy   // 14003 且上游明确指向模型容量。等待不应罚到账号或其它模型。
 	// ErrReasoningMissing 11155「reasoning_content_missing」（思考模式未回传上轮推理）→
 	// 请求级错误：不罚号（不冷却/不熔断/不 NoteError），仍轮转（严格租户拒、宽松租户可过）。
 	ErrReasoningMissing
@@ -121,6 +122,8 @@ func (k ErrKind) String() string {
 		return "auth_gateway_unavailable"
 	case ErrAuthRealm:
 		return "auth_realm_unavailable"
+	case ErrModelBusy:
+		return "model_busy"
 	case ErrReasoningMissing:
 		return "reasoning_content_missing"
 	case ErrClient:
@@ -187,8 +190,16 @@ type Error struct {
 	// 挂载点」）：Kind 决定「罚不罚」，RetryAfter 决定「罚多久」，同为上游
 	// 响应的一等公民，与 Kind/Status/Msg 同居信封而非另开解析层。
 	RetryAfter    time.Duration
-	retryDisabled bool // 原始信封明确禁止重试，脱敏或截断后仍需保留。
-	gatewayPage   bool // 不透传 HTML 网关页，避免回显账号或请求信息。
+	retryDisabled bool   // 原始信封明确禁止重试，脱敏或截断后仍需保留。
+	accessExpired bool   // 仅作下一次独立请求的续期依据，不可据此重发当前请求。
+	gatewayPage   bool   // 不透传 HTML 网关页，避免回显账号或请求信息。
+	rejection     string // 本次请求的拒绝类别，脱敏后仍须保留该判据。
+}
+
+// RequestRejected reports a request-level rejection. It is not evidence
+// against the account, its session, or the model.
+func (e *Error) RequestRejected() bool {
+	return e != nil && e.rejection != ""
 }
 
 func (e *Error) Error() string {
@@ -392,28 +403,6 @@ const softRateTimeLayout = "2006-01-02 15:04:05"
 // 用于区分"账号级软限流"（按账号冷却）与"模型级用量限流"（切模型即可用）。
 func IsModelRateLimit(body string) bool {
 	return strings.Contains(body, modelRateLimitCode) && readErrorSignals(body).code == modelRateLimitCode
-}
-
-// modelBusyCode 明确指向「模型繁忙」的业务 code。上游 14003 的文案是
-// "too many requests" + displayMsg "Model busy. Please switch models or retry later"，
-// 属于模型维度繁忙，不是账号整体被封；旧实现按账号级冷却会把 SG 等其它模型一起封死。
-const modelBusyCode = "14003"
-
-// ModelBusyReason 14003 模型级短退避在 pool.modelCooldowns 里的 reason 值。
-const ModelBusyReason = "14003 model busy"
-
-var (
-	reModelBusy    = regexp.MustCompile(`"code"\s*:\s*"?` + modelBusyCode + `"?`)
-	reModelBusyMsg = regexp.MustCompile(`(?i)model busy|模型繁忙`)
-)
-
-// IsModelBusy 报告 429 body 是否明确指向模型级繁忙（业务 code 14003，或上游固定文案
-// "Model busy" / "模型繁忙"）。命中后只锁触发模型，其它模型（如 -sg）保持可用。
-func IsModelBusy(body string) bool {
-	if body == "" {
-		return false
-	}
-	return reModelBusy.MatchString(body) || reModelBusyMsg.MatchString(body)
 }
 
 // modelBlockCode 明确指向「该后端无此模型」的业务 code（reference converter.MODEL_NOT_SERVABLE_CODES）。
@@ -701,6 +690,11 @@ func Classify(status int, body string) ErrKind {
 
 func classifyResponse(status int, body string, signals errorSignals, headers http.Header) ErrKind {
 	if kind := signals.authKind(status, headers); kind != ErrNone {
+		// A timed-out request can carry an old authentication envelope. Stop
+		// this request, but do not count it as a decision on the live session.
+		if status == http.StatusRequestTimeout {
+			return ErrAuthGateway
+		}
 		return kind
 	}
 	if signals.code == modelRateLimitCode {
@@ -719,9 +713,24 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
 		return ErrHardCredit
 	}
 	lower := strings.ToLower(body)
-	// 渠道校验单独识别，防止误禁用账号，调用方收到拒绝后停止派发。
-	if IsChannelCheck(body) {
-		return ErrAccountFault
+	// 同一业务码可能是渠道校验、内容策略或仅说明本次请求被拦截。
+	// 保留既有分类，但不能因通用拒绝文案换号重发或标记账号故障。
+	if status == http.StatusBadRequest || status == http.StatusForbidden || status >= 200 && status < 300 {
+		if signals.channelCode != "" {
+			return ErrAccountFault
+		}
+		if signals.contentCode != "" {
+			return ErrContentBlocked
+		}
+		if signals.requestCode != "" {
+			if strings.Contains(signals.text, "conversation id missing") {
+				return ErrAccountFault
+			}
+			if contentBlockedRule.hit(signals.text, signals.text) {
+				return ErrContentBlocked
+			}
+			return ErrClient
+		}
 	}
 	if accountFaultRule.hit(body, lower) {
 		return ErrAccountFault
@@ -736,6 +745,14 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
 	// 通用 429 兜底之前（issue #416）。只认 429，200 + 6020 文案不改变分类。
 	if status == http.StatusTooManyRequests && IsUpstreamQueue(body) {
 		return ErrUpstreamQueue
+	}
+	// #617 的 14003 同时带有通用的 "too many requests" 和明确的模型繁忙提示。
+	// 只在同一错误节点提供两项证据时缩小等待范围，不按请求标识或正文猜测。
+	if (status >= 200 && status < 300 || status == http.StatusBadRequest || status == http.StatusTooManyRequests) &&
+		signals.modelBusy && !signals.otherCode && signals.authKind(http.StatusBadRequest, nil) == ErrNone &&
+		!hardRule.hit(signals.text, signals.text) && !strings.Contains(signals.text, "积分耗尽") &&
+		!strings.Contains(signals.text, "account banned") {
+		return ErrModelBusy
 	}
 	// status==429 先于 hardRule（fork-scan-absorb T-3）：限流响应 body
 	// 高频携带 "quota exceeded"/"额度不足" 等跨两界措辞，hardRule 先判会误归
@@ -1507,13 +1524,7 @@ func IsUpstreamRestriction(body string) bool {
 
 // IsChannelCheck 同时核对业务码和渠道校验措辞，避免混淆同码内容审核。
 func IsChannelCheck(body string) bool {
-	lower := strings.ToLower(body)
-	if !codeMarker(lower, "11128") && !codeMarker(lower, "11-128") {
-		return false
-	}
-	return strings.Contains(body, "渠道校验") ||
-		strings.Contains(lower, "channel verification") ||
-		strings.Contains(lower, "official client")
+	return readErrorSignals(body).channelCode != ""
 }
 
 // ChatStream 发 chat 请求并返回原始 SSE body 流（调用方负责 Close）。
@@ -1641,7 +1652,7 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			if StopAuthDispatch(ue.Kind) {
 				return nil, resp.StatusCode, []byte(ue.Msg), ue
 			}
-			if ue.gatewayPage {
+			if ue.gatewayPage || ue.Kind == ErrModelBusy {
 				raw = []byte(ue.Msg)
 			} else if SafeErrorBody(string(raw)) != string(raw) {
 				raw = []byte(ue.RedactedBody())
@@ -1656,7 +1667,11 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
 		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
 		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
-		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+		body := monitorBody(resp.Body, c.IdleTimeout, cancel)
+		if wait, ok := ParseRetryAfter(resp.Header); ok {
+			body = &chatRetryBody{body, wait}
+		}
+		return body, resp.StatusCode, nil, nil
 	}
 }
 
@@ -2181,11 +2196,6 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain 
 		return remain, buckets, nil
 	}
 	for _, acct := range resp.Response.Data.Accounts {
-		// 资源点包（CapacityUnit=point，如「Buddy AI体验版资源点包」）不是
-		// 对话积分，不能计入余额与分桶（issue #534，与面板同口径）。
-		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
-			continue
-		}
 		r, _, _ := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2198,12 +2208,8 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain 
 			r = 0
 		}
 		remain += r
-		// 分桶：仅 soon>0 且能解析出有效到期时间、且确实在窗口内 → Expiring。
-		if soon > 0 && r > 0 && acct.CycleEndTime != "" {
-			// 上游时间为 UTC+8 墙钟（与 softRateResetLoc 同口径，官网展示时区）。
-			if expiry, perr := time.ParseInLocation(packageEndLayout, acct.CycleEndTime, softRateResetLoc); perr == nil {
-				buckets.addExpiry(now, end, expiry, r)
-			}
+		if soon > 0 && !acct.expiry.IsZero() {
+			buckets.addExpiry(now, end, acct.expiry, r)
 		}
 	}
 	buckets.Stable = remain - buckets.Expiring
@@ -2218,7 +2224,6 @@ type userResourceResp struct {
 			TotalDosage int64 `json:"TotalDosage"`
 			Accounts    []struct {
 				PackageName         string `json:"PackageName"`
-				CycleEndTime        string `json:"CycleEndTime"` // "2006-01-02 15:04:05"，缺省/空 = 无到期
 				CapacitySize        int64  `json:"CapacitySize"`
 				CapacityRemain      int64  `json:"CapacityRemain"`
 				CapacityUsed        int64  `json:"CapacityUsed"`
@@ -2227,6 +2232,8 @@ type userResourceResp struct {
 				CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
 				CapacityUnit        string `json:"CapacityUnit"`
 				OriginUnit          string `json:"OriginUnit"`
+
+				expiry time.Time // 由 personalResources 核验旧账单后填入
 			} `json:"Accounts"`
 		} `json:"Data"`
 	} `json:"Response"`
@@ -2255,12 +2262,8 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 	if s := resp.summary; s != nil {
 		return s.remain / reserveSummaryScale, s.used / reserveSummaryScale, s.size / reserveSummaryScale, s.count, nil
 	}
-	packs = 0
+	packs = len(resp.Response.Data.Accounts)
 	for _, acct := range resp.Response.Data.Accounts {
-		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
-			continue
-		}
-		packs++
 		r, u, s := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2289,16 +2292,15 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 }
 
 // isCreditPackage 判断套餐是否为对话积分（CapacityUnit/OriginUnit = credits）。
-// 字段缺失/为空按 credits 兼容旧响应；point 等其它单位不计入积分（issue #534）。
+// 旧响应允许缺失或空单位。两处只要有一处声明 point 等其它单位就跳过（#534）。
 func isCreditPackage(capacityUnit, originUnit string) bool {
-	unit := strings.TrimSpace(capacityUnit)
-	if unit == "" {
-		unit = strings.TrimSpace(originUnit)
+	for _, raw := range []string{capacityUnit, originUnit} {
+		unit := strings.TrimSpace(raw)
+		if unit != "" && !strings.EqualFold(unit, "credits") && !strings.EqualFold(unit, "credit") {
+			return false
+		}
 	}
-	if unit == "" {
-		return true
-	}
-	return strings.EqualFold(unit, "credits") || strings.EqualFold(unit, "credit")
+	return true
 }
 
 // respAccount 供 packageRemainUsed 解析的套餐字段（与 cmd/credit resourcePackage 同构）。

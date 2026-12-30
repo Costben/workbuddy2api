@@ -186,6 +186,7 @@ type entry struct {
 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
 	// 手工复活）同样落盘，重启后不残留旧计数。
 	sessionDeadFails int
+	expiredAccess    *accessExpiry // 当前会话收到的明确过期信号；不写入池快照。
 	// 只记当前计费归属的成功续期时间，绝不把令牌或令牌摘要带入快照。
 	// nil 表示旧快照缺少基线，0 表示已确认当时尚未记过成功续期。
 	refreshAt *int64
@@ -586,6 +587,7 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
 
 // stateFile 持久化格式。
 type stateFile struct {
+	Active   map[string][]string     `json:"active_by_realm,omitempty"`
 	Primary  map[string]string       `json:"primary_by_realm,omitempty"`
 	Accounts map[string]stateAccount `json:"accounts"`
 }
@@ -613,16 +615,6 @@ const (
 	modelBlockBaseTTL = 2 * time.Minute
 	modelBlockMaxTTL  = 10 * time.Minute
 	modelBlockShift   = 6 // 2^6=64 倍后封顶：2m×64>10m，实际封顶锚定 10m
-)
-
-// 14003「too many requests / Model busy」的模型级短退避参数。
-// 上游文案明确让客户端「switch models or retry later」，属于模型维度繁忙，不是账号被封；
-// 因此只锁触发模型（复用 modelCooldowns），60s 起、指数退避、封顶 10 分钟，
-// 该模型成功一次即清。免费 flash 被 14003 时，SG 等其它模型仍可继续服务。
-const (
-	modelBusyBaseTTL = time.Minute
-	modelBusyMaxTTL  = 10 * time.Minute
-	modelBusyShift   = 4 // 1m→2m→4m→8m→10m（封顶）
 )
 
 // sessionDeadThreshold 连续 ErrSessionDead（12153）达到该次数才永久禁用。

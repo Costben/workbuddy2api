@@ -136,7 +136,7 @@ func (p *taskProber) pause(now time.Time, wait time.Duration, limited bool) {
 
 func (h *Handler) probeCandidates() []string {
 	p := h.cfg.Pool
-	if !p.SingleAccountEnabled() {
+	if !p.FixedAccountsEnabled() {
 		return p.AvailableUIDs()
 	}
 	// 未知 task_id 不足以建立新绑定，更不能据此跨版本或遍历其他账号。
@@ -159,7 +159,7 @@ func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, t
 	}
 	uids := h.probeCandidates()
 	if len(uids) == 0 {
-		if h.cfg.Pool.SingleAccountEnabled() {
+		if h.cfg.Pool.FixedAccountsEnabled() {
 			return nil, errProbeUnavailable
 		}
 		return nil, errProbeNotFound
@@ -204,16 +204,16 @@ func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, t
 }
 
 func isTaskRateLimit(ue *upstream.Error) bool {
-	return ue != nil && (ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue)
+	return ue != nil && ue.Kind.Throttled()
 }
 
 func probeNotMine(err error) bool {
 	var ue *upstream.Error
-	if !errors.As(err, &ue) || upstream.IsAuthFailure(ue.Kind) {
+	if !errors.As(err, &ue) || upstream.IsAuthFailure(ue.Kind) || isTaskRateLimit(ue) {
 		return false
 	}
 	switch ue.Kind {
-	case upstream.ErrWafBlock, upstream.ErrSoftRate, upstream.ErrUpstreamQueue, upstream.ErrHardCredit:
+	case upstream.ErrWafBlock, upstream.ErrHardCredit:
 		return false
 	}
 	return ue.Status == http.StatusNotFound || ue.Status == http.StatusForbidden || ue.Status == http.StatusBadRequest

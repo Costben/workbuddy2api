@@ -116,6 +116,7 @@ func TestSummaryExactBeforeAggregation(t *testing.T) {
 			return jsonResp(200, fmt.Sprintf(`{"code":%d,"data":{"UserId":"owner","Packages":[
                 {"PackageCode":"%s","CycleTotalCapacity":"100","CycleUsedCapacity":"20.12345678","CycleRemainCapacity":"79.87654322","CapacityUnit":"credits"},
                 {"PackageCode":"other","CycleTotalCapacity":"5","CycleUsedCapacity":"2.87654322","CycleRemainCapacity":"2.12345678","CapacityUnit":"credit"},
+                {"PackageCode":"slice-points","SlicePeriodUsageDetails":[{"CapacityUnit":"point","CycleRemainCapacity":8000}]},
                 {"PackageCode":"points","CycleRemainCapacity":8000,"CapacityUnit":"point"}
             ]}}`, code, fixturePaid)), nil
 		})
@@ -222,8 +223,39 @@ func TestSummaryTransportErrorDoesNotExposeSecrets(t *testing.T) {
 	}
 }
 
+func TestLegacyAccountsExcludeConflictingUnits(t *testing.T) {
+	for _, fields := range []string{
+		`"CapacityUnit":"credits","OriginUnit":"point"`,
+		`"CapacityUnit":"point","OriginUnit":"credits"`,
+		`"capacityunit":"credits","originunit":" POINTS "`,
+		`"CapacityUnit":"credit","SlicePeriodUsageDetails":[{"OriginUnit":"point"}]`,
+		`"SlicePeriodUsageDetails":[{"CapacityUnit":"point"}]`,
+	} {
+		calls := 0
+		c := testClient(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.URL.Path != resourceSummaryPath {
+				t.Fatalf("unexpected lookup: %s", r.URL.Path)
+			}
+			return jsonResp(200, `{"code":0,"data":{"Accounts":[{"CapacityRemain":2},
+				{"CapacityRemain":15000,"CapacitySize":15000,`+fields+`}]}}`), nil
+		})
+		a := &auth.Auth{UID: "u", AccessToken: "fixture"}
+		remain, used, size, count, err := c.ResourceSummary(a)
+		if err != nil || remain != 2 || used != 0 || size != 0 || count != 1 {
+			t.Errorf("%s summary=%d/%d/%d count=%d err=%v", fields, remain, used, size, count, err)
+		}
+		remain, buckets, err := c.UserResourceDetailed(a, 24*time.Hour)
+		if err != nil || calls != 2 || remain != 2 || buckets != (CreditBuckets{Stable: 2}) {
+			t.Errorf("%s remain=%d buckets=%+v calls=%d err=%v", fields, remain, buckets, calls, err)
+		}
+	}
+}
+
 func TestSummaryUnknownIsNotZero(t *testing.T) {
 	for _, data := range []string{
+		`{"Accounts":[{"CapacityRemain":2,"SlicePeriodUsageDetails":[{"UID":"different"}]}]}`,
+		`{"Accounts":[{"CapacityRemain":2,"SlicePeriodUsageDetails":[null]}]}`,
 		`{}`, `{"Accounts":[{}]}`, `{"Packages":null}`, `{"Packages":[{}]}`, `{"Packages":[],"Accounts":[]}`,
 		`{"Packages":[],"packages":[]}`, `{"Packages":[],"TotalCount":4}`, `{"Packages":[],"HasMore":true}`,
 		`{"Packages":[],"PageNumber":1,"PageSize":100}`,
@@ -231,6 +263,11 @@ func TestSummaryUnknownIsNotZero(t *testing.T) {
 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":4},{"PackageCode":"P","CycleRemainCapacity":4}]}`,
 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":-1}]}`, `{"Packages":[{"PackageCode":"p","CycleRemainCapacity":null}]}`,
 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":10,"UserId":"not-owner"}]}`,
+		`{"Packages":[{"PackageCode":"p","UserId":"owner","SlicePeriodUsageDetails":[{"UserId":"other","CycleRemainCapacity":10}]}]}`,
+		`{"Packages":[{"PackageCode":"p","CapacityUnit":"credit","SlicePeriodUsageDetails":[{"OriginUnit":"point","CycleRemainCapacity":10}]}]}`,
+		`{"Packages":[{"PackageCode":"p","SlicePeriodUsageDetails":[{"TenantId":"unknown","CycleRemainCapacity":10}]}]}`,
+		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":10,"CycleFrozenCapacity":1}]}`,
+		`{"Packages":[{"PackageCode":"p","CapacityRemain":10,"CapacityUsed":5,"CapacitySize":15,"CycleFrozenCapacity":1}]}`,
 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":10,"CycleTotalCapacity":5}]}`,
 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":"92233720368.54775808"}]}`,
 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":4},{"PackageCode":"p","CycleRemainCapacity":4}]}`,

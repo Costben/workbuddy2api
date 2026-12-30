@@ -24,7 +24,7 @@ func (p *Pool) Unavailability(realm, model string) (reason string, wait time.Dur
 }
 
 func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string, time.Duration) {
-	if p.singleAccount {
+	if p.fixedAccountsLocked() {
 		if held := p.heldStateLocked(realm); held != "" {
 			return held, 0
 		}
@@ -33,10 +33,19 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
 		}
 	}
 	reason := "empty"
+	for _, uid := range p.active[realm] {
+		if p.byUID[uid] == nil {
+			reason = "unavailable"
+			break
+		}
+	}
 	var wait time.Duration
-	var recoverableBlock bool
+	var mayRecoverSooner bool
 	for _, e := range p.byUID {
 		if realm != "" && e.a.NativeRealm() != realm {
+			continue
+		}
+		if !p.permitsLocked(e) {
 			continue
 		}
 		r, d := p.entryWaitLocked(e, model, now)
@@ -51,13 +60,13 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
 		if d > 0 && (wait == 0 || d < wait) {
 			wait = d
 		}
-		if r == "model_missing" && d == 0 {
-			recoverableBlock = true
+		if d == 0 && (r == "model_missing" || r == "busy") {
+			mayRecoverSooner = true
 		}
 	}
-	if recoverableBlock {
-		// Another account's real deadline is not a minimum wait for a
-		// request that can already recheck a cached model lookup.
+	if mayRecoverSooner {
+		// A lease can end at any time, and a negative model lookup can be
+		// checked again. Another member's deadline is not a minimum wait.
 		wait = 0
 	}
 	return reason, wait
@@ -107,7 +116,7 @@ func (p *Pool) entryWaitLocked(e *entry, model string, now time.Time) (string, t
 				}
 			}
 			deadline := mc.deadline()
-			if !p.singleAccount && missing {
+			if !p.fixedAccountsLocked() && missing {
 				// The next request may clear a stale model lookup. The cache
 				// TTL is not an upstream wait. Keep any independent 6004 reset.
 				deadline = mc.ResetAt

@@ -153,15 +153,14 @@ func TestCrossRealmHotPathDoesNotBlockOnSlowCatalog(t *testing.T) {
 		&auth.Auth{UID: "u-gl", AccessToken: "at-gl", Domain: "www.workbuddy.ai", ExpiresAt: 9999999999},
 	)
 	slow := false
-	doneSlow := make(chan struct{})
+	releaseSlow := make(chan struct{})
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if slow {
-				time.Sleep(800 * time.Millisecond)
+				// Both probes share one gate. Only the test may close it.
 				select {
-				case <-doneSlow:
-				default:
-					close(doneSlow)
+				case <-releaseSlow:
+				case <-time.After(800 * time.Millisecond):
 				}
 			}
 			return &http.Response{
@@ -199,6 +198,17 @@ func TestCrossRealmHotPathDoesNotBlockOnSlowCatalog(t *testing.T) {
 	dynamicModelsCache.fetched = time.Now().Add(-2 * time.Hour)
 	dynamicModelsCache.Unlock()
 	slow = true
+	t.Cleanup(func() {
+		close(releaseSlow)
+		// Let the background refresh finish before restoring the cache.
+		deadline := time.Now().Add(3 * time.Second)
+		for h.cnCatalogRefreshing.Load() || h.glCatalogRefreshing.Load() {
+			if time.Now().After(deadline) {
+				t.Fatal("background catalog refresh did not finish")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
 	start := time.Now()
 	r, b, m := h.ResolveEffectiveModel("deepseek-v4.1-flash")
 	elapsed := time.Since(start)

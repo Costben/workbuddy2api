@@ -57,6 +57,60 @@ func TestExpirySummaryKeepsUnverifiedAmountsOutOfPriority(t *testing.T) {
 	}
 }
 
+func TestFreeSlicePeriodUsesBillingDay(t *testing.T) {
+	midnight := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		now  time.Time
+		date string
+	}{
+		{midnight.Add(-time.Second), "2026-12-31"},
+		{midnight, "2027-01-01"},
+	} {
+		start, end := freeSlicePeriod(tc.now)
+		if start != tc.date+" 00:00:00" || end != tc.date+" 23:59:59" {
+			t.Errorf("%v produced %q to %q", tc.now, start, end)
+		}
+	}
+}
+
+func TestExpiryIgnoresInvalidPlaceholderBeforeNewYear(t *testing.T) {
+	first := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
+	for _, input := range []string{`" 2027-01-01 "`, `"2027-01-01 00:00:00+08:00"`, `"2026-12-31T16:00:00Z"`} {
+		f := resourceFields{"deductionendtime": []byte("10000000000000"), "expiredtime": []byte(input)}
+		if got := f.expiry(nil, "deductionendtime", "expiredtime"); !got.Equal(first) {
+			t.Errorf("%s got %v want %v", input, got, first)
+		}
+	}
+}
+
+func TestExpiryFallbackKeepsFirstValidSource(t *testing.T) {
+	first := time.Now().In(softRateResetLoc).AddDate(0, 0, 1)
+	first = time.Date(first.Year(), first.Month(), first.Day(), 23, 0, 0, 0, softRateResetLoc)
+	for _, domain := range []string{"www.codebuddy.cn", "www.workbuddy.ai"} {
+		calls := 0
+		c := testClient(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.URL.Path != resourceSummaryPath {
+				t.Fatalf("unexpected lookup: %s", r.URL.Path)
+			}
+			return jsonResp(200, fmt.Sprintf(`{"code":0,"data":{"Packages":[
+				{"PackageCode":"first","CycleRemainCapacity":2,"DeductionEndTime":"0","ExpiredTime":%[1]d,"CycleEndTime":null},
+				{"PackageCode":"same-day","CycleRemainCapacity":3,"DeductionEndTime":"invalid","ExpiredTime":%[3]d,
+					"SlicePeriodUsageDetails":[{"UserID":"u","DeductionEndTime":%[2]d}]},
+				{"PackageCode":"next-day","CycleRemainCapacity":5,"DeductionEndTime":%[3]d,"ExpiredTime":null,"CycleEndTime":%[1]d},
+				{"PackageCode":"already-expired","CycleRemainCapacity":7,"DeductionEndTime":1609459200,"ExpiredTime":%[1]d},
+				{"PackageCode":"ambiguous","CycleRemainCapacity":11,"SlicePeriodUsageDetails":[{"ExpiredTime":%[1]d},{"ExpiredTime":%[2]d}]}
+			]}}`, first.Unix(), first.Add(30*time.Minute).UnixMilli(), first.Add(time.Hour).Unix())), nil
+		})
+		c.GlobalEnabled = true
+		remain, buckets, err := c.UserResourceDetailed(&auth.Auth{UID: "u", Domain: domain, AccessToken: "fixture"}, 72*time.Hour)
+		want := CreditBuckets{Expiring: 10, Stable: 18, FirstExpiryAt: first.Unix(), FirstDayAmount: 5}
+		if err != nil || calls != 1 || remain != 28 || buckets != want {
+			t.Fatalf("domain=%s remain=%d buckets=%+v calls=%d err=%v", domain, remain, buckets, calls, err)
+		}
+	}
+}
+
 func TestExpiryDetailsRequireReconciledPositiveBatches(t *testing.T) {
 	first := time.Now().Add(24 * time.Hour).Truncate(time.Second)
 	for _, tc := range []struct {
@@ -90,6 +144,49 @@ func TestExpiryDetailsRequireReconciledPositiveBatches(t *testing.T) {
 		if err != nil || calls != tc.calls || remain != int64(tc.reported) || buckets != tc.want {
 			t.Fatalf("case %+v: remain=%d buckets=%+v calls=%d err=%v", tc, remain, buckets, calls, err)
 		}
+	}
+}
+
+func TestExpiryLegacyAccountFallback(t *testing.T) {
+	first := time.Now().In(softRateResetLoc).Add(2 * time.Hour).Truncate(time.Second)
+	later := first.Add(48 * time.Hour)
+	for _, tc := range []struct {
+		name, fields string
+		expires      bool
+	}{
+		{"deduction fallback", fmt.Sprintf(`"CycleEndTime":"0","DeductionEndTime":%d`, first.UnixMilli()), true},
+		{"case insensitive", fmt.Sprintf(`"cycleendtime":"invalid","expiredtime":%d`, first.Unix()), true},
+		{"single period", fmt.Sprintf(`"SlicePeriodUsageDetails":[{"UID":"u","CycleEndTime":%d}]`, first.Unix()), true},
+		{"inner fallback", fmt.Sprintf(`"ExpiredTime":0,"SlicePeriodUsageDetails":[{"ExpiredTime":%d}]`, first.Unix()), true},
+		{"outer cycle first", fmt.Sprintf(`"CycleEndTime":"%s","DeductionEndTime":%d`, first.Format(packageEndLayout), later.Unix()), true},
+		{"outer cycle expired", fmt.Sprintf(`"CycleEndTime":"2020-01-01 00:00:00","ExpiredTime":%d`, first.Unix()), false},
+		// #622：旧 Accounts 也会返回秒、毫秒或带时区的周期截止，不能丢掉跨年前的批次。
+		{"cycle seconds", fmt.Sprintf(`"CycleEndTime":%d`, first.Unix()), true},
+		{"cycle millis", fmt.Sprintf(`"CycleEndTime":"%d"`, first.UnixMilli()), true},
+		{"cycle ISO", fmt.Sprintf(`"CycleEndTime":"%s"`, first.UTC().Format(time.RFC3339)), true},
+		{"short placeholder", fmt.Sprintf(`"CycleEndTime":1,"ExpiredTime":%d`, first.Unix()), true},
+		{"padded placeholder", fmt.Sprintf(`"CycleEndTime":"0000000001","ExpiredTime":%d`, first.Unix()), true},
+		{"ambiguous units", fmt.Sprintf(`"CycleEndTime":"12345678901","ExpiredTime":%d`, first.Unix()), true},
+		{"multiple periods", fmt.Sprintf(`"SlicePeriodUsageDetails":[{"ExpiredTime":%d},{"ExpiredTime":%d}]`, first.Unix(), later.Unix()), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := testClient(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return mkDetailedResp(`{"CapacityRemain":2,` + tc.fields + `}`), nil
+			})
+			c.GlobalEnabled = true
+			want := CreditBuckets{Stable: 2}
+			if tc.expires {
+				want = CreditBuckets{Expiring: 2, FirstExpiryAt: first.Unix(), FirstDayAmount: 2}
+			}
+			for i, domain := range []string{"www.codebuddy.cn", "www.workbuddy.ai"} {
+				remain, buckets, err := c.UserResourceDetailed(&auth.Auth{UID: "u", Domain: domain, AccessToken: "fixture"}, 24*time.Hour)
+				if err != nil || calls != i+1 || remain != 2 || buckets != want {
+					t.Fatalf("domain=%s remain=%d buckets=%+v calls=%d err=%v", domain, remain, buckets, calls, err)
+				}
+			}
+		})
 	}
 }
 

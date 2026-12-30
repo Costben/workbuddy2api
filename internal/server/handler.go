@@ -121,7 +121,8 @@ type Handler struct {
 	cfg Config
 	mux *http.ServeMux
 	// wafIP 只汇总独立请求的 WAF 403，用于区分账号和出口网络故障。
-	wafIP wafIPGate
+	wafIP      wafIPGate
+	busyModels modelBackoff
 
 	// largeUsed 最近承接过大上下文请求的号（uid → 时刻），见 LargeRequestBytes。
 	largeMu   sync.Mutex
@@ -320,7 +321,6 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
-	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailed()
 	sticky := 0
 	if h.cfg.StickyCount != nil {
 		sticky = h.cfg.StickyCount()
@@ -333,21 +333,23 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// (域, 模型) 的最近探索时刻（键 "realm|model"）。与 accounts[].model_costs
 	// 行对照即可读出「探索→毕业」全链路（单一事实来源，不做双表示）。零回归只增键。
 	exploreEvents, exploreLast := h.cfg.Pool.CostExploreStatus()
+	snapshot := h.cfg.Pool.StatusSnapshot()
 	// realm_totals 按域分组的计数汇总（双 realm 并存时运维一眼看到各域可用性）：
 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts":            h.accountStatuses(),
-		"single_account":      h.cfg.Pool.SingleStatus(),
+		"accounts":            h.accountStatuses(snapshot.Accounts),
+		"single_account":      snapshot.Single,
+		"active_accounts":     snapshot.Active,
 		"prompt_reload":       h.cfg.PromptReload && h.cfg.ModelRules != nil,
 		"prompt_reload_error": h.cfg.PromptReload && h.cfg.ModelRules != nil && h.cfg.ModelRules.ReloadFailed(),
-		"total":               total,
-		"healthy":             healthy,
-		"cooling":             cooling,
-		"disabled":            disabled,
-		"in_flight_full":      inFlightFull,
-		"realm_totals": map[string]map[string]int{
-			"cn":     countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("cn")),
-			"global": countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("global")),
+		"total":               snapshot.Counts.Total,
+		"healthy":             snapshot.Counts.Healthy,
+		"cooling":             snapshot.Counts.Cooling,
+		"disabled":            snapshot.Counts.Disabled,
+		"in_flight_full":      snapshot.Counts.InFlightFull,
+		"realm_totals": map[string]pool.StatusCounts{
+			"cn":     snapshot.CN,
+			"global": snapshot.Global,
 		},
 		"sticky_sessions": sticky,
 		"redis_mode":      redisMode,
@@ -357,17 +359,6 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 			"per_model":    exploreLast,
 		},
 	})
-}
-
-// countsMapFrom 把 CountsDetailed 五元组编码为 /status realm_totals 的字段对象。
-func countsMapFrom(total, healthy, cooling, disabled, inFlightFull int) map[string]int {
-	return map[string]int{
-		"total":          total,
-		"healthy":        healthy,
-		"cooling":        cooling,
-		"disabled":       disabled,
-		"in_flight_full": inFlightFull,
-	}
 }
 
 // dynamicModelsCache 动态模型缓存。
@@ -645,7 +636,7 @@ func (h *Handler) catalogAccount(realm string) (*auth.Auth, func()) {
 		return nil, nil
 	}
 	release := func() {}
-	if p.SingleAccountEnabled() {
+	if p.FixedAccountsEnabled() {
 		release = p.Lease(a)
 		if release == nil {
 			return nil, nil
@@ -775,7 +766,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
 	realm, bareModel, crossMode := h.ResolveEffectiveModel(peek.Model)
-	single := h.cfg.Pool.SingleAccountEnabled()
+	single := h.cfg.Pool.FixedAccountsEnabled()
 	routeChanged := false
 	if single {
 		realm = h.cfg.Pool.SingleRealm(realm)
@@ -816,7 +807,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyKey = session.StickyFallbackKey(body)
 	}
 	stickyUID := ""
-	if !single && h.cfg.Session != nil && stickyKey != "" {
+	if !h.cfg.Pool.SingleAccountEnabled() && h.cfg.Session != nil && stickyKey != "" {
 		// 传给 ResolveForModel 的是**完整**模型名（peek.Model，含 realm 前缀）。
 		// 粘性命中校验走 injected AvailableForModel 闭包 → 闭包内部 resolveModel 剥前缀
 		// 得 realm+bare，再按 realm 过滤可用集合。若传已剥前缀的 bareModel，闭包对裸名
@@ -952,12 +943,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
 		alreadyAcquired := false
-		single = single || h.cfg.Pool.SingleAccountEnabled()
+		single = single || h.cfg.Pool.FixedAccountsEnabled()
 		if single && len(tried) > 0 && !routeChanged {
 			break
 		}
-		if !single && stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+		if !h.cfg.Pool.SingleAccountEnabled() && stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+			acct = h.cfg.Pool.PickStickyForRealm(stickyUID, bareModel, realm)
 			if h.cfg.StickyWait > 0 {
+				acct = nil
 				var waitErr error
 				acct, waitErr = h.acquireSticky(r.Context(), stickyUID, bareModel, realm)
 				if waitErr != nil {
@@ -971,8 +964,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				alreadyAcquired = acct != nil
-			} else {
-				acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
 			}
 			if acct == nil || (realm != "" && acct.NativeRealm() != realm) {
 				acct = nil
@@ -1016,6 +1007,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.status = http.StatusServiceUnavailable
 			break
 		}
+		dispatchRealm := acct.NativeRealm()
+		if h.modelBusy(w, st, dispatchRealm, bareModel, nil) {
+			return
+		}
 		tried[acct.UID] = true
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
@@ -1037,72 +1032,33 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue // 最后一个名额被并发抢走 → 换号
 		}
 
-		// 令牌临近过期，先按本次决策的凭据续期。失败时停止原请求，不换号重发。
-		if before := acct.RefreshSnapshot(); before.NeedsRefresh(h.cfg.RefreshSkew) {
-			origin := captureIdentity(acct)
-			if err := h.cfg.Upstream.RefreshTokenIfCurrent(acct, before, nil); err != nil {
-				st.uid, st.nick = acct.UID, acct.Nickname
-				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate {
-					releaseHeld()
-					st.status = http.StatusTooManyRequests
-					setRetryAfter(w, ue.RetryAfter)
-					writeOpenAIError(w, st.status, "refresh_rate_limited", "Token refresh is rate limited. Please wait before retrying.")
-					return
-				}
-				if wait, _ := upstream.RefreshBackoff(err); wait > 0 {
-					releaseHeld()
-					st.status = http.StatusServiceUnavailable
-					setRetryAfter(w, wait)
-					if ue != nil && ue.Kind == upstream.ErrAuthGateway {
-						writeAuthFailure(w, ue)
-					} else {
-						writeOpenAIError(w, st.status, "refresh_unavailable", "Token refresh is temporarily unavailable. Please retry after the indicated delay.")
-					}
-					return
-				}
-				if errors.Is(err, auth.ErrRefreshLockBusy) {
-					releaseHeld()
-					st.status = http.StatusServiceUnavailable
-					writeOpenAIError(w, st.status, "refresh_busy", "Account refresh is in progress. Please try again shortly.")
-					return
-				}
-				if errors.Is(err, upstream.ErrRefreshSuperseded) {
-					fail(acct.UID)
-					st.status = http.StatusServiceUnavailable
-					writeOpenAIError(w, st.status, "account_changed", "The account changed while refreshing. Please try again.")
-					return
-				}
-				shared := upstream.SharedRefreshFailure(err)
-				if ue != nil && upstream.StopAuthDispatch(ue.Kind) {
-					if !shared {
-						h.noteAuthFailure(acct, ue.Kind, true, origin)
-					}
-					st.status = http.StatusServiceUnavailable
-					fail(acct.UID)
-					writeAuthFailure(w, ue)
-					return
-				}
-				releaseHeld()
-				st.status = http.StatusServiceUnavailable
-				writeOpenAIError(w, st.status, "refresh_unavailable", "Token refresh did not complete. Check the account status before retrying.")
-				return
-			}
-			if h.cfg.Pool.AuthByUID(acct.UID) != acct {
+		// 只在独立请求的预检阶段续期。原请求遭拒后就此结束，不重新派发。
+		if failure := h.prepareSession(acct, bareModel, true); failure != nil {
+			st.uid, st.nick = acct.UID, acct.Nickname
+			if failure.unbind {
 				fail(acct.UID)
-				st.status = http.StatusServiceUnavailable
-				writeOpenAIError(w, st.status, "account_changed", "The account changed while refreshing. Please try again.")
-				return
+			} else {
+				releaseHeld()
 			}
+			st.status = failure.write(w, false)
+			return
 		}
 
 		if !guard.allow(r.Context(), h, acct, bareModel, body) {
+			if guard.refusal.RequestRejected() {
+				guard.reportPreflightFailure(w, st)
+				return
+			}
 			fail(acct.UID)
 			if single || !guard.more(r.Context()) {
 				break
 			}
 			i-- // No generation was attempted.
 			continue
+		}
+		// 续期或余额检查期间，另一个在途请求可能刚收到等待指示。
+		if h.modelBusy(w, st, dispatchRealm, bareModel, nil) {
+			return
 		}
 		st.uid = acct.UID
 		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
@@ -1123,7 +1079,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			fail(acct.UID)
 			break
 		}
-		single = single || h.cfg.Pool.SingleAccountEnabled()
+		single = single || h.cfg.Pool.FixedAccountsEnabled()
 		dispatch := h.cfg.Upstream.ChatStreamContext
 		ctx := r.Context()
 		var trace dispatchTrace
@@ -1170,8 +1126,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if uerr != nil {
 			kind := uerr.Kind
+			if uerr.RequestRejected() {
+				st.status = writeRequestRejection(w, uerr)
+				return
+			}
 			if upstream.StopAuthDispatch(kind) {
-				h.noteAuthFailure(acct, kind, false, origin)
+				h.noteAuthFailure(acct, uerr, false, origin)
 				fail(acct.UID)
 				st.status = http.StatusServiceUnavailable
 				writeAuthFailure(w, uerr)
@@ -1181,14 +1141,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				status = http.StatusBadGateway
 			}
 			st.status = status
-			// 拒绝只属于本次请求。不改变角色、内容、线路或账号重发。
-			if upstream.IsChannelCheck(string(respBody)) {
-				fail(acct.UID)
-				st.status = status
-				writeOpenAIErrorHint(w, status, "channel_check_rejected", string(respBody),
-					"upstream channel verification rejected this request; account availability is unchanged")
-				return
-			}
 			if kind == upstream.ErrContentBlocked {
 				// 内容命中网关内容防火墙：立即回客户端，**不轮转**——换任何账号都会撞同一
 				// 审核，轮转纯属浪费时间。不罚账号（ErrContentBlocked 分支无冷却/熔断/NoteError）。
@@ -1317,6 +1269,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if len(respBody) > 0 {
 				uerr.Msg = string(respBody)
 			}
+			if h.modelBusy(w, st, dispatchRealm, bareModel, uerr) {
+				return
+			}
 			lastErr = uerr
 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr, origin.scope)
 			fail(acct.UID)
@@ -1330,14 +1285,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		// HTTP 200 可能只有错误帧。读完响应后才记成功、解除 11102/14003 负缓存和写粘性。
+		// HTTP 200 可能只有错误帧。读完响应后才记成功、解除 11102 负缓存和写粘性。
 		noteSuccess := func() {
 			h.cfg.Pool.NoteSuccessFor(acct, origin.current)
 			if h.cfg.Pool.AuthByUID(acct.UID) != acct || !origin.current() {
 				return
 			}
 			h.cfg.Pool.BlockModelClear(acct.UID, bareModel, origin.scope)
-			if !single && stickyKey != "" && h.cfg.Session != nil && !rotateMode {
+			if !h.cfg.Pool.SingleAccountEnabled() && stickyKey != "" && h.cfg.Session != nil && !rotateMode {
 				h.cfg.Session.Bind(stickyKey, acct.UID)
 			}
 		}
@@ -1348,15 +1303,36 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
-			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
+			var firstResponse http.ResponseWriter
+			sErr := upstream.StreamWithFirstError(w, stats, upstream.ChatRetryAfter(rc), upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
-			}))
+			}), func(first *upstream.Error) bool {
+				if first.Kind.Throttled() || first.RequestRejected() {
+					firstResponse = w
+					return true
+				}
+				return false
+			})
 			if sErr == nil {
 				noteSuccess()
 			} else if errors.As(sErr, &uerr) {
-				// 已发出 SSE 头，错误帧由 StreamHint 写入。仅记录失败，不重发请求。
-				st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
-				fail(acct.UID)
+				if uerr.RequestRejected() {
+					rc.Close()
+					st.ttfb = stats.TTFB()
+					st.status = writeRequestRejection(firstResponse, uerr)
+					return
+				}
+				// 已开流时只记录失败，不重发请求或重复写入错误。
+				if !h.modelBusy(firstResponse, st, dispatchRealm, bareModel, uerr) {
+					st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
+					fail(acct.UID)
+					if firstResponse != nil {
+						// 还没有写入任何帧，复用非流式 429 响应及等待时间，不再派发。
+						rc.Close()
+						lastErr = uerr
+						break
+					}
+				}
 			} else if upstream.IsEmptyStreamError(sErr) {
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
 				// 兜底（HTTP 头已发出只能 200），但这是上游缺陷不是成功——日志/
@@ -1407,6 +1383,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		rc.Close()
 		if err != nil {
 			if errors.As(err, &uerr) {
+				if uerr.RequestRejected() {
+					st.status = writeRequestRejection(w, uerr)
+					return
+				}
+				if h.modelBusy(w, st, dispatchRealm, bareModel, uerr) {
+					return
+				}
 				st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
 				fail(acct.UID)
 				if upstream.IsAuthFailure(uerr.Kind) {
@@ -1444,7 +1427,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if guard.denied > 0 && lastErr == nil {
 		st.status = http.StatusServiceUnavailable
 		st.reserveDenied = true
-		reserveUnavailable(w)
+		guard.reserveUnavailable(w)
 		return
 	}
 	// 认证失败已单独处理。限流和排队返回 429，其余暂不可用返回 503。
@@ -1457,7 +1440,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// （无上游原文）固定 no_healthy_account hint。
 	hint := upstream.NoHealthyAccountHint()
 	var ue *upstream.Error
-	if errors.As(lastErr, &ue) {
+	hasUpstreamError := errors.As(lastErr, &ue)
+	reason := h.availability(w, realm, bareModel, ue)
+	if hasUpstreamError {
 		hint = h.hintOf(ue.Kind, ue.Msg, bareModel, reqHasImage, ue)
 		switch ue.Kind {
 		case upstream.ErrSoftRate:
@@ -1480,7 +1465,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				msg = "waf ip-level block: upstream firewall is blocking the gateway IP, rotation stopped; retry after the block window expires"
 			}
 		}
-		if s := strings.TrimSpace(ue.Msg); s != "" {
+		if ue.Kind.Throttled() && ue.RetryAfter > 0 && ue.RetryAfter <= upstream.MaxRetryAfter {
+			// 首帧及聚合错误只用最终的 Retry-After。旧正文可能携带冲突的
+			// retry_policy 和其他请求的标识，保留固定业务码供面板区分等待原因。
+			switch ue.Code {
+			case "429", "6004", "6020", "14003":
+				// 仅保留与实际等待头一致的重置时刻，不带回原始消息。
+				if at, ok := upstream.ParseRateReset(ue.Msg); ok && at.After(time.Now()) {
+					if wait, ok := upstream.ParseRetryAfter(w.Header()); ok && (time.Until(at)-wait).Abs() < 2*time.Second {
+						msg += " Reset at " + at.In(upstream.SoftRateResetLoc()).Format("2006-01-02 15:04:05") + " UTC+8."
+					}
+				}
+				public, _ := json.Marshal(map[string]string{"code": ue.Code, "msg": msg})
+				msg = string(public)
+			}
+		} else if s := strings.TrimSpace(ue.Msg); s != "" {
 			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
 			msg = s
 		}
@@ -1488,7 +1487,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if single && ue != nil && ue.Kind == upstream.ErrSoftRate {
 		msg = "The active account is rate limited. Please wait before retrying."
 	}
-	reason := h.availability(w, realm, bareModel, ue)
 	if lastTransportFailure && lastErr != nil && ue == nil && reason == "" {
 		reason = "upstream_unreachable"
 	}
@@ -1529,11 +1527,10 @@ func rotateBackoff(i int, ctx context.Context) bool {
 //
 // 十条路径，各司其职：
 //   - ErrHardCredit → CooldownUntilTomorrow4AM：即时硬冷却到次日 04:00（等签到恢复）。
-//   - ErrSoftRate → 优先对齐上游重置墙钟（带「将在 … 重置」时 6004 / 14003 走模型级豁免、
-//     其余走账号级，均不指数堆加）；无重置时间时 14003 走模型级短退避（60s 起、封顶
-//     10m），其余走账号级有界退避（soft_rate 基数起、softStreak 翻倍、封顶 soft_rate_max，
-//     冷却中兜底探测不翻倍）。P1-2 后冷却时长优先采信 Retry-After 头
-//     （uerr.RetryAfter，body 文案墙钟之外的头形态来源）。
+//   - ErrSoftRate → 优先对齐上游重置墙钟（带「将在 … 重置」时 6004 走模型级豁免、
+//     非 6004 走账号级，均不指数堆加）；无重置时间才走有界退避（soft_rate 基数起、
+//     softStreak 翻倍、封顶 soft_rate_max，冷却中兜底探测不翻倍）。P1-2 后冷却时长
+//     优先采信 Retry-After 头（uerr.RetryAfter，body 文案墙钟之外的头形态来源）。
 //   - ErrWafBlock → 账号级软冷却（WAF 403 修复 P0-1）：**不 Disable**——WAF 403 是
 //     IP/指纹维频控信号（报告 §6：双账号 403 后账号本身健康），罚过即走、到期自愈。
 //     时长优先 Retry-After 头（P1-2）；缺失按 wafCooldownBase(60s) 起 · 2^softStreak
@@ -1598,39 +1595,16 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 统一对齐上游重置时间（重构核心）：只要 body 带「将在 … 重置」，无论业务
 		// code 是 6004 还是 11140 rate-limiting 等形态，都精确冷却到该墙钟、绝不
 		// softStreak 指数堆加。
-		//   - 模型级（6004 / 14003 Model busy）→ CooldownSoftForModel：写
-		//     modelCooldowns[model]，切模型豁免（issue #31 语义；14003 上游原文
-		//     明确让客户端 switch models，不能按账号级封死 SG 等其它模型）。
-		//   - 账号级（其余）→ CooldownSoftRate：写账号级 until，不产生模型豁免
+		//   - 模型级（6004）→ CooldownSoftForModel：写 modelCooldowns[model]，切模型
+		//     豁免（既有 issue #31 语义）。
+		//   - 账号级（非 6004）→ CooldownSoftRate：写账号级 until，不产生模型豁免
 		//     （普通账号级限流不该因切模型绕过）。
 		if resetAt := rateReset(body, uerr); !resetAt.IsZero() {
 			if model != "" && (upstream.IsModelRateLimit(body) || (uerr != nil && uerr.Code == "6004")) {
 				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, "6004 model rate limit", scope...)
 				return
 			}
-			if upstream.IsModelBusy(body) {
-				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, upstream.ModelBusyReason, scope...)
-				return
-			}
 			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, resetAt, "429 rate limit", scope...)
-			return
-		}
-		// 14003 无重置文案：只锁触发模型的短退避（60s 起、封顶 10m），
-		// 免费 flash 繁忙时 SG 等其它模型仍可选；有 Retry-After 头时对齐该时刻。
-		if upstream.IsModelBusy(body) {
-			if uerr != nil && uerr.RetryAfter > 0 {
-				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, time.Now().Add(uerr.RetryAfter), model, upstream.ModelBusyReason, scope...)
-			} else {
-				h.cfg.Pool.CooldownSoftForModelBackoff(uid, model, 0, upstream.ModelBusyReason, scope...)
-			}
-			return
-		}
-		// P1-2：body 无重置文案但带 Retry-After 头 → 冷却到该时刻（不做指数堆加，
-		// 与重置墙钟同一对齐语义）。头优先于「有界退避」，但**低于** body 重置文案
-		// （上方已 return）——文案是上游更权威的口径（WAF 403 报告 §2.1：intl CLI
-		// 同序，Retry-After 也只在无重置文案时兜底）。
-		if uerr != nil && uerr.RetryAfter > 0 {
-			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, time.Now().Add(uerr.RetryAfter), "429 rate limit (retry-after)", scope...)
 			return
 		}
 		// 无重置时间 → 账号级有界退避（soft_rate 基数起、softStreak 翻倍、封顶
@@ -1646,8 +1620,8 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			return
 		}
 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block", scope...)
-	case upstream.ErrUpstreamQueue:
-		// 排队是全局队列，不冷却、不计数、不禁用。返回 429 让客户端等待。
+	case upstream.ErrUpstreamQueue, upstream.ErrModelBusy:
+		// 排队和模型繁忙都不应冷却、计数或禁用账号。
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
@@ -1674,8 +1648,8 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 账号 —— 于是被校验到的号在面板上显示「已禁用（需重新登录）」，用户以为凭证
 		// 坏了去重扫，扫完还是被禁（凭证从来没问题）。账号本身是好的，禁用是误判。
 		// 渠道校验属于本次请求，不清凭证、不标禁用。
-		if upstream.IsChannelCheck(body) {
-			// chatCompletions 已直接透传；防御调用同样不罚账号。
+		if uerr.RequestRejected() || upstream.IsChannelCheck(body) {
+			// 错误摘要可能已脱敏，优先使用解析原始信封时得到的判据。
 			return
 		}
 		if upstream.IsUpstreamRestriction(body) {
@@ -1964,7 +1938,7 @@ func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm st
 }
 
 func (h *Handler) pickForEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) *auth.Auth {
-	if h.cfg.Pool.SingleAccountEnabled() {
+	if h.cfg.Pool.FixedAccountsEnabled() {
 		return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
 	}
 	if crossMode == "cn_first" {

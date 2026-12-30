@@ -19,8 +19,11 @@ import (
 // independently, even if the operator configured a very large account pool.
 type creditChecks struct {
 	denied                      int
+	reason                      string
 	elapsed                     time.Duration
+	modelWait                   time.Duration
 	refusal                     *upstream.Error
+	renewal                     *refreshFailure
 	authUID, authNick, authLine string
 }
 
@@ -30,10 +33,17 @@ const (
 )
 
 func (c *creditChecks) more(ctx context.Context) bool {
-	return c.refusal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
+	return c.modelWait == 0 && c.refusal == nil && c.renewal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
 }
 
-func (c *creditChecks) reject() bool {
+func (c *creditChecks) reject(reason string) bool {
+	// Do not expose per-account results or turn mixed evidence into a
+	// claim that every account ran out of credit.
+	if c.denied == 0 {
+		c.reason = reason
+	} else if c.reason != reason {
+		c.reason = "unverified"
+	}
 	c.denied++
 	return false
 }
@@ -84,14 +94,20 @@ func (h *Handler) sameCreditAccount(a *auth.Auth) bool {
 }
 
 func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, model string, body []byte) bool {
-	if !h.sameCreditAccount(a) || ctx.Err() != nil {
-		return c.reject()
+	if !h.sameCreditAccount(a) {
+		return c.reject("stale")
+	}
+	if err := ctx.Err(); err != nil {
+		return c.reject(upstream.ReserveFailureReason(err))
 	}
 	if a.CreditReserve == 0 {
 		return true
 	}
+	if c.elapsed >= reserveCheckTime {
+		return c.reject("timeout")
+	}
 	if a.CreditReserve < 0 || !c.more(ctx) {
-		return c.reject()
+		return c.reject("unverified")
 	}
 	start := time.Now()
 	probe, cancel := context.WithTimeout(ctx, reserveCheckTime-c.elapsed)
@@ -105,15 +121,22 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
 	if errors.As(err, &ue) && ue.StopsReplay() {
 		c.refusal = ue
 		if upstream.StopAuthDispatch(ue.Kind) {
-			h.noteAuthFailure(a, ue.Kind, false, origin)
+			h.noteAuthFailure(a, ue, false, origin)
 		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrWafBlock || ue.Kind == upstream.ErrHardCredit {
 			h.applyErrorPolicy(a.UID, ue.Kind, "", "", ue, origin.scope)
 		}
 		c.authUID, c.authNick, c.authLine = a.UID, a.Nickname, a.ProxyName
 		return false
 	}
-	if err != nil || !ok || probe.Err() != nil || !h.sameCreditAccount(a) {
-		return c.reject()
+	switch {
+	case !h.sameCreditAccount(a):
+		return c.reject("stale")
+	case probe.Err() != nil:
+		return c.reject(upstream.ReserveFailureReason(probe.Err()))
+	case err != nil:
+		return c.reject(upstream.ReserveFailureReason(err))
+	case !ok:
+		return c.reject("insufficient")
 	}
 	return true
 }
@@ -122,18 +145,33 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
 // has finished. Release before handling the response (including video polls).
 // Media without a reserve keeps the original concurrency rules outside fixed mode.
 func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, search bool, model string, send func()) bool {
-	if search || a.CreditReserve != 0 || h.cfg.Pool.SingleAccountEnabled() {
+	if search || a.CreditReserve != 0 || h.cfg.Pool.FixedAccountsEnabled() {
 		release := h.cfg.Pool.Lease(a)
 		if release == nil {
 			if a.CreditReserve != 0 {
-				c.reject()
+				c.reject("busy")
 			}
 			return false
 		}
 		defer release()
 	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if failure := h.prepareSession(a, model, false); failure != nil {
+		c.renewal = failure
+		c.authUID, c.authNick, c.authLine = a.UID, a.Nickname, a.ProxyName
+		return false
+	}
 	if !c.allow(ctx, h, a, "", nil) || !h.cfg.Pool.CanDispatch(a, model) {
 		return false
+	}
+	// 预检期间其他在途请求可能刚收到模型等待。与聊天一样，在实际提交前重查。
+	if !search {
+		c.modelWait = h.busyModels.wait(busyModel{a.NativeRealm(), model}, 0, time.Now())
+		if c.modelWait > 0 {
+			return false
+		}
 	}
 	send()
 	return true
@@ -142,18 +180,26 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
 func (c *creditChecks) refusalStatus(w http.ResponseWriter) int {
 	ue := c.refusal
 	setRetryAfter(w, ue.RetryAfter)
-	if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue || ue.Status == http.StatusTooManyRequests {
+	if ue.Kind.Throttled() || ue.Status == http.StatusTooManyRequests {
 		return http.StatusTooManyRequests
 	}
 	return http.StatusServiceUnavailable
 }
 
 func (c *creditChecks) reportPreflightFailure(w http.ResponseWriter, st *chatStat) bool {
-	if c.refusal == nil {
+	if c.modelWait > 0 {
+		writeModelBusy(w, st, c.modelWait)
+		return true
+	}
+	if c.refusal == nil && c.renewal == nil {
 		return false
 	}
 	st.uid, st.nick, st.line = c.authUID, c.authNick, c.authLine
-	if upstream.StopAuthDispatch(c.refusal.Kind) {
+	if c.renewal != nil {
+		st.status = c.renewal.write(w, false)
+	} else if c.refusal.RequestRejected() {
+		st.status = writeRequestRejection(w, c.refusal)
+	} else if upstream.StopAuthDispatch(c.refusal.Kind) {
 		st.status = http.StatusServiceUnavailable
 		writeAuthFailure(w, c.refusal)
 	} else {
@@ -163,7 +209,17 @@ func (c *creditChecks) reportPreflightFailure(w http.ResponseWriter, st *chatSta
 	return true
 }
 
-func reserveUnavailable(w http.ResponseWriter) {
-	writeOpenAIError(w, http.StatusServiceUnavailable, "credit_reserve",
-		"No eligible account passed the credit reserve check. Check the balance and model pricing.")
+func (c *creditChecks) reserveUnavailable(w http.ResponseWriter) {
+	reason := c.reason
+	switch reason {
+	case "schema", "group_mismatch", "identity", "incomplete", "amount",
+		"timeout", "unavailable", "stale", "insufficient", "busy":
+	default:
+		reason = "unverified"
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{
+		"type": "api_error", "code": "credit_reserve",
+		"message":        "No eligible account passed the credit reserve check. Check the balance and model pricing.",
+		"reserve_source": "gateway", "reserve_reason": reason,
+	}})
 }

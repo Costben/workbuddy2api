@@ -79,6 +79,10 @@ func (p *Pool) noteAuthFailure(uid, reason string, selected *auth.Auth, guard ..
 	if e == nil || e.disabled {
 		return false
 	}
+	if reason == sessionDeadReason && selected != nil && e.expiredAccess != nil &&
+		!e.expiredAccess.renewed && e.expiredAccess.session == generationOf(selected.RefreshSnapshot()) {
+		e.expiredAccess.refused = true
+	}
 	e.sessionDeadFails++
 	if e.sessionDeadFails < sessionDeadThreshold {
 		e.failedSession = &observed
@@ -156,6 +160,9 @@ func (p *Pool) SetManualDisabled(uid string, disabled bool, reason string) (foun
 		return true, false
 	}
 	p.setManualDisabledLocked(e, disabled, reason)
+	if disabled && p.dropActiveLocked(uid) {
+		p.drainLocked(e)
+	}
 	return true, true
 }
 
@@ -428,6 +435,9 @@ func (p *Pool) noteSuccess(uid string, selected *auth.Auth, guard ...func() bool
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e := p.selectedLocked(uid, selected, guard...); e != nil {
+		if e.expiredAccess != nil && e.expiredAccess.renewed && selected != nil {
+			e.expiredAccess = nil
+		}
 		e.successCount++
 		e.lastSuccess = time.Now()
 		e.fails = 0
@@ -449,7 +459,7 @@ func (p *Pool) Status(uid string) (Status, bool) {
 	if !ok {
 		return Status{}, false
 	}
-	return p.statusOf(uid, e), true
+	return p.statusOf(uid, e, time.Now()), true
 }
 
 // AuthByUID 返回账号的完整凭证（给调度器/运维接口用）。
@@ -510,14 +520,30 @@ func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.
 // 这是粘性能"换得动"的关键：绑定只记 uid，若只按账号级 healthy 校验，
 // 被模型级限额的号（账号整体仍健康）会被持续选中直到轮换次数耗尽。
 func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+	return p.pickByUIDForModel(uid, model, "", false)
+}
+
+// PickStickyForRealm validates the request's realm before updating a binding.
+// Only a real request for an existing member may refill vacant seats.
+func (p *Pool) PickStickyForRealm(uid, model, realm string) *auth.Auth {
+	return p.pickByUIDForModel(uid, model, realm, true)
+}
+
+func (p *Pool) pickByUIDForModel(uid, model, realm string, sticky bool) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
 		return nil
 	}
+	if sticky {
+		realm = p.singleRealmLocked(realm)
+		if realm != "" && e.a.NativeRealm() != realm {
+			return nil
+		}
+	}
 	now := time.Now()
-	if (p.singleAccount && p.primaryLocked(e.a.NativeRealm()) != e) || !e.healthyForModel(now, model) {
+	if (p.fixedAccountsLocked() && !p.boundLocked(e)) || !e.healthyForModel(now, model) {
 		return nil
 	}
 	if p.inFlightFull(e) {
@@ -532,6 +558,18 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	// 沿着会话绑定持续压在已烧空的号上，正常选号里的门槛完全绕开。
 	if !p.modelCreditOKLocked(e, model) {
 		return nil
+	}
+	if sticky && p.canGrowLocked(e.a.NativeRealm(), now) {
+		// The bound account already passed the credit floor, so lower-balance
+		// candidates would also be excluded by the ordinary picker.
+		var candidates []*entry
+		for _, other := range p.byUID {
+			if other.a.NativeRealm() == e.a.NativeRealm() && other.healthyForModel(now, model) &&
+				!p.inFlightFull(other) && p.creditFloorOKLocked(other) {
+				candidates = append(candidates, other)
+			}
+		}
+		p.growActiveLocked(e, candidates)
 	}
 	e.lastUsed = now
 	// 粘性路径同样推进 usedSeq/pickSeq：粘性重度使用的账号在 LRU 兜底
@@ -621,10 +659,57 @@ func (p *Pool) servableLocked(realm string) bool {
 	return false
 }
 
+// StatusCounts 与 CountsDetailed 同口径。满载属于健康账号的子集，固定接单名额不改变健康分类。
+type StatusCounts struct {
+	Total        int `json:"total"`
+	Healthy      int `json:"healthy"`
+	Cooling      int `json:"cooling"`
+	Disabled     int `json:"disabled"`
+	InFlightFull int `json:"in_flight_full"`
+}
+
+func (c *StatusCounts) add(row *Status, limit int) {
+	c.Total++
+	switch {
+	case row.Disabled || row.ManualDisabled || row.RealmUnavailable:
+		c.Disabled++
+	case row.Cooling:
+		c.Cooling++
+	default:
+		c.Healthy++
+		if limit > 0 && row.InFlight >= limit {
+			c.InFlightFull++
+		}
+	}
+}
+
+type StatusSnapshot struct {
+	Accounts []Status
+	Counts   StatusCounts
+	CN       StatusCounts
+	Global   StatusCounts
+	Single   SingleAccountStatus
+	Active   ActiveAccountStatus
+}
+
+// StatusSnapshot 一次读锁下从同一批行汇总，避免目录热加载把总数、分版计数和名单切到不同批次。
+func (p *Pool) StatusSnapshot() StatusSnapshot {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	s := StatusSnapshot{Single: p.singleStatusLocked(now), Active: p.activeStatusLocked()}
+	s.Accounts = p.listLocked(now, &s)
+	return s
+}
+
 // List 返回所有账号状态（按 UID 排序，稳定输出）。
 func (p *Pool) List() []Status {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	return p.listLocked(time.Now(), nil)
+}
+
+func (p *Pool) listLocked(now time.Time, summary *StatusSnapshot) []Status {
 	uids := make([]string, 0, len(p.byUID))
 	for uid := range p.byUID {
 		uids = append(uids, uid)
@@ -632,14 +717,26 @@ func (p *Pool) List() []Status {
 	sort.Strings(uids)
 	out := make([]Status, 0, len(uids))
 	for _, uid := range uids {
-		out = append(out, p.statusOf(uid, p.byUID[uid]))
+		e := p.byUID[uid]
+		row := p.statusOf(uid, e, now)
+		out = append(out, row)
+		if summary != nil {
+			limit := p.inFlightLimit(e)
+			summary.Counts.add(&row, limit)
+			switch row.Realm {
+			case "cn":
+				summary.CN.add(&row, limit)
+			case "global":
+				summary.Global.add(&row, limit)
+			}
+		}
 	}
 	return out
 }
-func (p *Pool) statusOf(uid string, e *entry) Status {
+
+func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
 	// 只取池内此刻已加载的会话。目录可能已有更新，持久化的回滚水位也可能属于上次登录。
 	timing := e.observeSession(e.a)
-	now := time.Now()
 	failures, _ := e.failuresAfterRefresh(timing, now)
 	// reason 过期清理：非 disabled 账号若 until 已过期/零值，reason 清空（与落盘
 	// 清理 cooledReasonLocked 同口径）。disabled 账号的 reason 是禁用原因，保留。
@@ -744,7 +841,7 @@ func (p *Pool) rateLimitedModelsLocked(e *entry, now time.Time) []RateLimitedMod
 		mc := e.modelCooldowns[m]
 		if mc.active(now) {
 			until := mc.effectiveUntil(now)
-			if p.singleAccount {
+			if p.fixedAccountsLocked() {
 				until = mc.deadline()
 			}
 			row := RateLimitedModel{

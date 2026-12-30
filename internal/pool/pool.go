@@ -4,6 +4,7 @@ package pool
 
 import (
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +23,10 @@ type Pool struct {
 	mu            sync.RWMutex
 	byUID         map[string]*entry
 	singleAccount bool
-	primary       map[string]string // 按版本固定的 UID，与持久化状态一起恢复
+	policySet     bool // 首次完整读取账号目录可能晚于启动配置
+	activeLimit   int
+	active        map[string][]string // 每个版本的固定成员，按入组选取顺序
+	primary       map[string]string   // 按版本固定的 UID，与持久化状态一起恢复
 	stateFp       string
 	dirty         atomic.Bool // 内存有变更待落盘
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
@@ -343,7 +347,7 @@ func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
 	if e == nil || !e.a.RealmAllowed() {
 		return nil
 	}
-	if p.singleAccount && (p.primaryLocked(e.a.NativeRealm()) != e || !e.healthy(time.Now())) {
+	if p.fixedAccountsLocked() && (!p.boundLocked(e) || !e.healthy(time.Now())) {
 		return nil
 	}
 	limit := p.inFlightLimit(e)
@@ -449,13 +453,13 @@ func (p *Pool) drainLocked(e *entry) {
 }
 
 func (p *Pool) heldStateLocked(realm string) string {
-	if !p.singleAccount {
+	if !p.fixedAccountsLocked() {
 		return ""
 	}
 	if len(p.draining[realm]) > 0 {
 		return "busy"
 	}
-	if p.quarantined[p.primary[realm]] != nil {
+	if p.singleAccount && p.quarantined[p.primary[realm]] != nil {
 		return "unavailable"
 	}
 	return ""
@@ -492,23 +496,26 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 }
 
 func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool) {
-	latest := make(map[string]*auth.Auth, len(auths))
-	for _, a := range auths {
-		latest[a.UID] = a
-	}
+	directory := indexAuthDirectory(auths)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	previous := p.stateEntriesLocked()
+	conflicts := directory.reconcileLocked(previous)
+	latest := directory.latest
 	changed := false
-	for uid, e := range p.stateEntriesLocked() {
+	for uid, e := range previous {
 		// 旧快照没有 file_id。对暂时找不到对应凭据的旧记录先保留状态，
 		// 全部文件可读后再核对，避免升级时误删冷却或停用标记。
 		unknown := e.fileID == "" && latest[uid] == nil
-		broken := rejected[e.fileID] || (unknown && len(rejected) > 0)
+		broken := conflicts[uid] || rejected[e.fileID] || (unknown && len(rejected) > 0)
 		paused := disabled[e.fileID] || (unknown && len(disabled) > 0)
 		if broken || paused {
 			delete(latest, uid)
 			// 只有明确停用才交还主号名额。解析失败或两种文件并存时保持原绑定。
 			if paused && !broken {
+				if p.dropActiveLocked(uid) {
+					changed = true
+				}
 				for realm, primary := range p.primary {
 					if primary == uid {
 						delete(p.primary, realm)
@@ -523,6 +530,7 @@ func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool)
 			changed = true
 		} else if latest[uid] == nil {
 			p.drainLocked(e)
+			p.dropActiveLocked(uid)
 			delete(p.byUID, uid)
 			delete(p.quarantined, uid)
 			for realm, primary := range p.primary {
@@ -577,6 +585,12 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		if uid == a.UID && realm != a.NativeRealm() {
 			delete(p.primary, realm)
 			p.dirty.Store(true)
+		}
+	}
+	for realm, members := range p.active {
+		if realm != a.NativeRealm() && slices.Contains(members, a.UID) {
+			p.dropActiveLocked(a.UID)
+			break
 		}
 	}
 	if e.creditExpiry != nil && e.a != a {

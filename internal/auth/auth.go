@@ -343,7 +343,7 @@ func Parse(raw []byte) (*Auth, error) {
 			Auth   struct {
 				AccessToken  string `json:"accessToken"`
 				RefreshToken string `json:"refreshToken"`
-				ExpiresAt    int64  `json:"expiresAt"`
+				ExpiresAt    expiry `json:"expiresAt"`
 				Domain       string `json:"domain"`
 				Realm        string `json:"realm"`
 			} `json:"auth"`
@@ -384,7 +384,7 @@ func Parse(raw []byte) (*Auth, error) {
 		a = Auth{
 			AccessToken:  n.Auth.AccessToken,
 			RefreshToken: n.Auth.RefreshToken,
-			ExpiresAt:    n.Auth.ExpiresAt,
+			ExpiresAt:    int64(n.Auth.ExpiresAt),
 			Domain:       n.Auth.Domain,
 			realm:        n.Auth.Realm,
 			UID:          n.Account.UID,
@@ -401,7 +401,7 @@ func Parse(raw []byte) (*Auth, error) {
 		var f struct {
 			AccessToken  string `json:"accessToken"`
 			RefreshToken string `json:"refreshToken"`
-			ExpiresAt    int64  `json:"expiresAt"`
+			ExpiresAt    expiry `json:"expiresAt"`
 			Domain       string `json:"domain"`
 			Realm        string `json:"realm"`
 			UID          string `json:"uid"`
@@ -425,7 +425,7 @@ func Parse(raw []byte) (*Auth, error) {
 		a = Auth{
 			AccessToken:  f.AccessToken,
 			RefreshToken: f.RefreshToken,
-			ExpiresAt:    f.ExpiresAt,
+			ExpiresAt:    int64(f.ExpiresAt),
 			Domain:       f.Domain,
 			realm:        f.Realm,
 			UID:          f.UID,
@@ -449,9 +449,7 @@ func Parse(raw []byte) (*Auth, error) {
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return nil, fmt.Errorf("parse_error: missing accessToken")
 	}
-	if refreshed, ok := aliasTime(probe["refresh_succeeded_at"], false); ok && refreshed > 0 {
-		a.RefreshSucceededAt = refreshed
-	}
+	a.RefreshSucceededAt, _ = accountTime(probe["refresh_succeeded_at"])
 	a.storedTokens = a.tokenVersion()
 	return &a, nil
 }
@@ -639,8 +637,7 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled
 	if err != nil {
 		return nil, err
 	}
-	// Preserve the legacy duplicate rule only for unprotected accounts.
-	// A stale copy of the same UID must never negate an operator's reserve.
+	// 保护积分的重复文件一律拒绝。其余重复文件保留给账号池核对历史绑定。
 	seenUID := make(map[string]*Auth, len(files))
 	conflicts := make(map[string]bool)
 	var out []*Auth
@@ -675,9 +672,9 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled
 		if prev := seenUID[a.UID]; prev != nil {
 			if a.CreditReserve > 0 || prev.CreditReserve > 0 || conflicts[a.UID] {
 				conflicts[a.UID] = true
-				log.Printf("WARN: uid %s duplicated across %q and %q，配置了保留积分，本次不加载，请移走重复账号文件", logfmt.UID8(a.UID), prev.FilePath, f)
+				log.Printf("WARN: uid %s duplicated across %q and %q，配置了保留积分，本次不加载，请移走重复账号文件", logfmt.UID8(a.UID), filepath.Base(prev.FilePath), filepath.Base(f))
 			} else {
-				log.Printf("WARN: uid %s duplicated across %q and %q，保留后加载的配置", logfmt.UID8(a.UID), prev.FilePath, f)
+				log.Printf("WARN: uid %s duplicated across %q and %q，请核对账号目录并移走多余副本", logfmt.UID8(a.UID), filepath.Base(prev.FilePath), filepath.Base(f))
 			}
 		}
 		seenUID[a.UID] = a
