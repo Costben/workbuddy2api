@@ -1,8 +1,8 @@
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 9ea5c9e..ef23b8f 100644
+index dd703cc..661fe31 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -1670,6 +1670,12 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+@@ -1668,6 +1668,12 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
  	case upstream.ErrUnsupportedContent:
  		// 11101 unsupported content type（input_audio / video 等）：同样是请求内容
  		// 决定的错误（issue #530）。零动作，chatCompletions 已 fail-fast 透传。
@@ -77,29 +77,29 @@ index 27683c0..4c0df31 100644
  		})
  	}
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 3fba65b..89a754b 100644
+index f127f4c..c5ff7cd 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
-@@ -68,6 +68,9 @@ const (
- 	ErrAccountRestricted
+@@ -69,6 +69,9 @@ const (
  	ErrAuthGateway // 身份网关的 HTML 拒绝页。停止本次请求，不记为凭据失败。
  	ErrAuthRealm   // 本地配置停用了凭据所属版本。不得把凭据发往其它版本。
+ 	ErrModelBusy   // 14003 且上游明确指向模型容量。等待不应罚到账号或其它模型。
 +	// ErrReasoningMissing 11155「reasoning_content_missing」（思考模式未回传上轮推理）→
 +	// 请求级错误：不罚号（不冷却/不熔断/不 NoteError），仍轮转（严格租户拒、宽松租户可过）。
 +	ErrReasoningMissing
  )
  
  func (k ErrKind) String() string {
-@@ -118,6 +121,8 @@ func (k ErrKind) String() string {
- 		return "auth_gateway_unavailable"
- 	case ErrAuthRealm:
+@@ -121,6 +124,8 @@ func (k ErrKind) String() string {
  		return "auth_realm_unavailable"
+ 	case ErrModelBusy:
+ 		return "model_busy"
 +	case ErrReasoningMissing:
 +		return "reasoning_content_missing"
  	case ErrClient:
  		return "client"
  	default:
-@@ -340,6 +345,24 @@ func isPromptTooLongStatus(status int) bool {
+@@ -351,6 +356,24 @@ func isPromptTooLongStatus(status int) bool {
  		status == http.StatusRequestEntityTooLarge
  }
  
@@ -124,7 +124,7 @@ index 3fba65b..89a754b 100644
  // softRateResetLoc 上游 429 6004 文案中的重置时间固定按 UTC+8 解释（上游文案如此，
  // 与容器时区无关）。
  var softRateResetLoc = time.FixedZone("UTC+8", 8*60*60)
-@@ -713,6 +736,12 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
+@@ -752,6 +775,12 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
  	if isPromptTooLongStatus(status) && promptTooLongRule.hit(body, lower) {
  		return ErrPromptTooLong
  	}

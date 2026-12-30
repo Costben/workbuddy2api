@@ -1,8 +1,8 @@
 diff --git a/cmd/server/config.go b/cmd/server/config.go
-index bfab68b..8364e4b 100644
+index 5acc77d..48cffdc 100644
 --- a/cmd/server/config.go
 +++ b/cmd/server/config.go
-@@ -201,6 +201,12 @@ type Config struct {
+@@ -202,6 +202,12 @@ type Config struct {
  		// 错误策略）。默认 "30m"（≤48 次/天/模型）；"0" 关停（完全回到现状行为）；
  		// 空值回落默认。
  		CostExploreInterval string `json:"cost_explore_interval"`
@@ -15,7 +15,7 @@ index bfab68b..8364e4b 100644
  	} `json:"pool"`
  
  	SessionSticky struct {
-@@ -530,6 +536,21 @@ func (c *Config) normalize() error {
+@@ -531,6 +537,21 @@ func (c *Config) normalize() error {
  	default:
  		return fmt.Errorf("pool.cross_realm: 不支持的模式 %q（只能是 off/merge/cn_first）", c.Pool.CrossRealm)
  	}
@@ -38,7 +38,7 @@ index bfab68b..8364e4b 100644
  		return fmt.Errorf("session_sticky.ttl: %w", err)
  	}
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index 2f95904..0741d1f 100644
+index 7671639..b6e67d0 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
 @@ -312,6 +312,8 @@ func main() {
@@ -207,10 +207,10 @@ index 0000000..225195c
 +	}
 +}
 diff --git a/internal/pool/pick.go b/internal/pool/pick.go
-index a2f6d8d..9a64de8 100644
+index 9824261..e3f53f0 100644
 --- a/internal/pool/pick.go
 +++ b/internal/pool/pick.go
-@@ -68,6 +68,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+@@ -73,6 +73,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
  		if p.inFlightFull(e) {
  			continue // 在途占满：跳过（max=0 不限时不触发）
  		}
@@ -220,7 +220,7 @@ index a2f6d8d..9a64de8 100644
  		cands = append(cands, e)
  	}
  	// 保底积分（issue #364）：优先从「积分不低于 floor」的账号里选。全部低于保底
-@@ -252,7 +255,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+@@ -264,7 +267,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
  // pickEarliestExpiryLocked 全冷却兜底：在非禁用的软冷却/熔断账号中选截止最早的一个。
  // 仅允许纯本地退避或熔断参与，短时余额冷却与硬余额冷却均排除。
  // 被 tried 排除、在途占满的账号同样跳过（维持请求级轮换 + 租约语义）。无任何可用返回 nil。
@@ -231,7 +231,7 @@ index a2f6d8d..9a64de8 100644
  	var best *entry
  	for uid, e := range p.byUID {
  		if tried != nil && tried[uid] {
-@@ -261,9 +266,12 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
+@@ -273,9 +278,12 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
  		if realm != "" && e.a.NativeRealm() != realm {
  			continue // 域过滤：池内跨 realm 的冷却账号不参与本 realm 兜底
  		}
@@ -246,10 +246,10 @@ index a2f6d8d..9a64de8 100644
  			continue
  		}
 diff --git a/internal/pool/pool.go b/internal/pool/pool.go
-index f9bde7b..de977f1 100644
+index 5b63a82..03ab7e6 100644
 --- a/internal/pool/pool.go
 +++ b/internal/pool/pool.go
-@@ -45,6 +45,11 @@ type Pool struct {
+@@ -49,6 +49,11 @@ type Pool struct {
  	// 临期窗口为零时连历史分桶的权重也关闭。强优先仅在显式开启时生效。
  	expiryWindow  time.Duration
  	expiringFirst bool
@@ -261,7 +261,7 @@ index f9bde7b..de977f1 100644
  	// costExploreInterval costTier 条件探索窗口（issue #136 方案 a′，SetCostExploreInterval
  	// 注入；默认 defaultCostExploreInterval 30m）。tier 0 垄断 + tier 1 存在且距上次
  	// 探索 ≥ 窗口时，本次 pick 生效层切 tier 1-only（探索=搭车改道，零新增上游请求）。
-@@ -170,6 +175,50 @@ func (p *Pool) creditFloorOKLocked(e *entry) bool {
+@@ -174,6 +179,50 @@ func (p *Pool) creditFloorOKLocked(e *entry) bool {
  	return e.credits >= p.creditFloor
  }
  
@@ -313,10 +313,10 @@ index f9bde7b..de977f1 100644
  // issue #136）。0 = 关停（完全回到现状行为）；正值覆盖默认 30m。
  // 注意：与 SetSoftRateMax「非正值保留默认」不同，0 在这里是**合法值**（关停开关，
 diff --git a/internal/pool/state.go b/internal/pool/state.go
-index d039991..60f0e11 100644
+index 7a6ed57..d9766f9 100644
 --- a/internal/pool/state.go
 +++ b/internal/pool/state.go
-@@ -528,6 +528,11 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+@@ -554,6 +554,11 @@ func (p *Pool) pickByUIDForModel(uid, model, realm string, sticky bool) *auth.Au
  	if !p.singleAccount && !p.creditFloorOKLocked(e) {
  		return nil
  	}
@@ -325,11 +325,11 @@ index d039991..60f0e11 100644
 +	if !p.modelCreditOKLocked(e, model) {
 +		return nil
 +	}
- 	e.lastUsed = now
- 	// 粘性路径同样推进 usedSeq/pickSeq：粘性重度使用的账号在 LRU 兜底
- 	// （pick 按 usedSeq 选最旧）眼中不再是"最旧"，与 pick 的严格全序语义对齐
+ 	if sticky && p.canGrowLocked(e.a.NativeRealm(), now) {
+ 		// The bound account already passed the credit floor, so lower-balance
+ 		// candidates would also be excluded by the ordinary picker.
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 492fb28..e387430 100644
+index c7304fc..3ac4762 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
 @@ -81,6 +81,10 @@ type Config struct {
@@ -343,7 +343,7 @@ index 492fb28..e387430 100644
  }
  
  // notFoundCooldown 上游 404 的固定短冷却时长。
-@@ -210,6 +214,7 @@ func NewHandler(cfg Config) *Handler {
+@@ -211,6 +215,7 @@ func NewHandler(cfg Config) *Handler {
  	}
  	if cfg.Pool != nil {
  		cfg.Pool.SetCreditFloor(cfg.CreditFloor)
