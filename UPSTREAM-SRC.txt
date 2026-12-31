@@ -4,5 +4,5 @@
 维护者留存并继续维护。许可为 MIT（见 LICENSE，版权归原作者）——再分发请保留
 LICENSE 与版权声明。
 
-打包说明：v2.19.3 • 0117 • verify net credits, distinguish request rejections and preserve account state
-打包时间：2026-12-30 11:20:54
+打包说明：Task results, Windows and Compose scripts, durable schedules and shared balance updates
+打包时间：2026-12-30 19:18:48
