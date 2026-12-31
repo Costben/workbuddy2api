@@ -38,10 +38,10 @@ index 5acc77d..48cffdc 100644
  		return fmt.Errorf("session_sticky.ttl: %w", err)
  	}
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index 7671639..b6e67d0 100644
+index a682521..f9a86a3 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -312,6 +312,8 @@ func main() {
+@@ -314,6 +314,8 @@ func main() {
  		ModelsAllowed: cfg.Models.Allowed,
  		// 运维管理端点开关（config admin.enabled，默认 false）。
  		AdminEnabled: cfg.Admin.Enabled,
@@ -207,7 +207,7 @@ index 0000000..225195c
 +	}
 +}
 diff --git a/internal/pool/pick.go b/internal/pool/pick.go
-index 9824261..e3f53f0 100644
+index adb0e4f..432229e 100644
 --- a/internal/pool/pick.go
 +++ b/internal/pool/pick.go
 @@ -73,6 +73,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
@@ -246,10 +246,10 @@ index 9824261..e3f53f0 100644
  			continue
  		}
 diff --git a/internal/pool/pool.go b/internal/pool/pool.go
-index 5b63a82..03ab7e6 100644
+index ace6ca3..e192dbd 100644
 --- a/internal/pool/pool.go
 +++ b/internal/pool/pool.go
-@@ -49,6 +49,11 @@ type Pool struct {
+@@ -53,6 +53,11 @@ type Pool struct {
  	// 临期窗口为零时连历史分桶的权重也关闭。强优先仅在显式开启时生效。
  	expiryWindow  time.Duration
  	expiringFirst bool
@@ -261,7 +261,7 @@ index 5b63a82..03ab7e6 100644
  	// costExploreInterval costTier 条件探索窗口（issue #136 方案 a′，SetCostExploreInterval
  	// 注入；默认 defaultCostExploreInterval 30m）。tier 0 垄断 + tier 1 存在且距上次
  	// 探索 ≥ 窗口时，本次 pick 生效层切 tier 1-only（探索=搭车改道，零新增上游请求）。
-@@ -174,6 +179,50 @@ func (p *Pool) creditFloorOKLocked(e *entry) bool {
+@@ -179,6 +184,50 @@ func (p *Pool) creditFloorOKLocked(e *entry) bool {
  	return e.credits >= p.creditFloor
  }
  
@@ -313,10 +313,10 @@ index 5b63a82..03ab7e6 100644
  // issue #136）。0 = 关停（完全回到现状行为）；正值覆盖默认 30m。
  // 注意：与 SetSoftRateMax「非正值保留默认」不同，0 在这里是**合法值**（关停开关，
 diff --git a/internal/pool/state.go b/internal/pool/state.go
-index 7a6ed57..d9766f9 100644
+index 079974e..4812e72 100644
 --- a/internal/pool/state.go
 +++ b/internal/pool/state.go
-@@ -554,6 +554,11 @@ func (p *Pool) pickByUIDForModel(uid, model, realm string, sticky bool) *auth.Au
+@@ -592,6 +592,11 @@ func (p *Pool) pickByUIDForModel(uid, model, realm string, sticky bool) *auth.Au
  	if !p.singleAccount && !p.creditFloorOKLocked(e) {
  		return nil
  	}

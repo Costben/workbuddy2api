@@ -46,7 +46,7 @@ index f650f36..5acc77d 100644
  		c.Pool.BreakerThreshold = 3
  	}
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index c508f60..c8b4229 100644
+index 702e9a6..faf086e 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
 @@ -117,6 +117,8 @@ func main() {
@@ -71,7 +71,7 @@ index c508f60..c8b4229 100644
  		})
  		sessRouter.LoadFromStore() // 启动时从 Redis 恢复粘性（读操作仅此处）
  		sessRouter.StartGC()
-@@ -280,6 +286,7 @@ func main() {
+@@ -282,6 +288,7 @@ func main() {
  		LargeRequestCooldown:     cfg.LargeRequestCooldownDur,
  		LargeRequestBudget:       cfg.Pool.LargeRequestBudget,
  		LargeRequestBudgetWindow: cfg.LargeRequestBudgetWindowDur,
@@ -637,7 +637,7 @@ index 8fb4ea6..7763d3a 100644
  	uid8 := uid
  	if len(uid8) > 8 {
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index c5ff7cd..9fa0574 100644
+index 94e6ea3..ec7cc4e 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
 @@ -1088,7 +1088,7 @@ func (c *Client) chatBase(a *auth.Auth) string {
@@ -649,7 +649,7 @@ index c5ff7cd..9fa0574 100644
  func (c *Client) prepareBody(body []byte, realm, uid, conversationID string) []byte {
  	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
  	if realmKey(realm) == "global" {
-@@ -1572,7 +1572,11 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+@@ -1587,7 +1587,11 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
  	// ensureConsoleSystem 在 prepareBody 后统一套用全局脚本：首条消息非 system 时前置
  	// 兜底 system（防 console 域上游 code 11-128；#119 后 global 出站固定 /v2，
  	// 该兜底保留——上游对 /v2 是否需要 system 无实测反证，删了无回滚路径）。
